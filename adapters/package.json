@@ -1,0 +1,16 @@
+{
+  "name": "adapters",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.113.0",
+    "@agentclientprotocol/codex-acp": "^2.12.1"
+  }
+}

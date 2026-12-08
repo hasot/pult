@@ -1,0 +1,132 @@
+import Foundation
+
+/// Флоу-шаблоны и роли агентов. Шаблоны — JSON-файлы в Application Support/Pult/templates,
+/// роли — главный список `~/.claude/agents/harness-*.md` + список проекта `.claude/agents/`.
+enum Catalog {
+
+    // MARK: - Templates
+
+    static let defaultTemplates: [FlowTemplate] = [
+        FlowTemplate(id: "chat", name: "Чат", summary: "без флоу — работаешь с моделью сам, флоу можно запустить позже", stages: []),
+        FlowTemplate(id: "team-claude", name: "Команда: ведёт Claude", summary: "Claude делает, Codex и Gemini оценивают, предлагают правки и критикуют друг друга — до согласия", stages: [], lead: "claude"),
+        FlowTemplate(id: "team-gemini", name: "Команда: ведёт Gemini", summary: "Gemini делает, Claude и Codex оценивают, предлагают правки и критикуют друг друга — до согласия", stages: [], lead: "gemini"),
+        FlowTemplate(id: "team-codex", name: "Команда: ведёт Codex", summary: "Codex делает, Claude и Gemini оценивают, предлагают правки и критикуют друг друга — до согласия", stages: [], lead: "codex"),
+        FlowTemplate(id: "team-three", name: "Команда: три мнения", summary: "Claude, Codex и Gemini отвечают независимо, потом вслепую оценивают ответы друг друга; лучший ответ дописывает итог", writesCode: false, stages: [], mode: "three"),
+        FlowTemplate(id: "quick", name: "Быстрая правка", summary: "Работа → Проверка → Итог", stages: [
+            FlowStage(id: "work", name: "Работа", role: "executor"),
+            FlowStage(id: "check", name: "Проверка", role: "verifier", kind: "review", reviews: "work", maxRounds: 2),
+            FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
+        ]),
+        FlowTemplate(id: "feature", name: "Фича", summary: "Полный харнес: разбор, план, критик, работа, ревью, проверка, итог", stages: [
+            FlowStage(id: "intake", name: "Разбор", role: "analyst",
+                      instruction: "Переформулируй задачу своими словами, перечисли допущения. Если без ответа человека нельзя двигаться — задай вопрос."),
+            FlowStage(id: "plan", name: "План", role: "planner",
+                      instruction: "Напиши короткий план реализации: какие файлы, какие шаги, как проверить. Код не пиши."),
+            FlowStage(id: "critic", name: "Критик плана", role: "critic", kind: "review", reviews: "plan", maxRounds: 3),
+            FlowStage(id: "work", name: "Работа", role: "executor",
+                      instruction: "Реализуй утверждённый план в этом worktree. Закоммить изменения в текущую ветку."),
+            FlowStage(id: "review", name: "Ревью", role: "reviewer", kind: "review", reviews: "work", maxRounds: 3),
+            FlowStage(id: "check", name: "Проверка", role: "verifier", kind: "review", reviews: "work", maxRounds: 2),
+            FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
+        ]),
+        FlowTemplate(id: "research", name: "Исследование", summary: "Без кода: разбор, изучение, критик, итог", writesCode: false, stages: [
+            FlowStage(id: "intake", name: "Разбор", role: "analyst",
+                      instruction: "Переформулируй вопрос, перечисли, что нужно выяснить."),
+            FlowStage(id: "study", name: "Изучение", role: "researcher",
+                      instruction: "Изучи код/данные и ответь на вопрос с доказательствами (файлы, строки). Ничего не меняй."),
+            FlowStage(id: "critic", name: "Критик", role: "critic", kind: "review", reviews: "study", maxRounds: 2),
+            FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
+        ]),
+        FlowTemplate(id: "review-pr", name: "Ревью PR", summary: "Для слушателя Slack: ревью PR → итог", writesCode: false, stages: [
+            FlowStage(id: "review", name: "Ревью PR", role: "reviewer",
+                      instruction: "Сделай ревью указанного PR (gh pr diff/view). Найди BLOCKER/CRITICAL/IMPORTANT/MINOR с файлом и строкой."),
+            FlowStage(id: "critic", name: "Проверка замечаний", role: "critic", kind: "review", reviews: "review", maxRounds: 2),
+            FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
+        ]),
+        FlowTemplate(id: "analysis", name: "Анализ задачи", summary: "Для слушателя Slack: что происходит в задаче, декомпозиция", writesCode: false, stages: [
+            FlowStage(id: "study", name: "Анализ", role: "researcher",
+                      instruction: "Разбери задачу: что происходит (3–6 строк), что меняется для юзера, что бэк/фронт, декомпозиция фронта, риски."),
+            FlowStage(id: "critic", name: "Критик", role: "critic", kind: "review", reviews: "study", maxRounds: 2),
+            FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
+        ]),
+        FlowTemplate(id: "question", name: "Вопрос", summary: "Короткий ответ: как сейчас / варианты / рекомендую", writesCode: false, stages: [
+            FlowStage(id: "study", name: "Ответ", role: "researcher",
+                      instruction: "Ответь по схеме: как сейчас / варианты / рекомендую. Опирайся на код."),
+            FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
+        ]),
+    ]
+
+    static func loadTemplates() -> [FlowTemplate] {
+        let dir = Paths.templates
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        for t in defaultTemplates {
+            let f = dir.appendingPathComponent("\(t.id).json")
+            if !FileManager.default.fileExists(atPath: f.path), let d = try? enc.encode(t) {
+                try? d.write(to: f)
+            }
+        }
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        let dec = JSONDecoder()
+        let loaded = files.filter { $0.pathExtension == "json" }
+            .compactMap { try? dec.decode(FlowTemplate.self, from: Data(contentsOf: $0)) }
+        let order = defaultTemplates.map(\.id)
+        return loaded.sorted { (order.firstIndex(of: $0.id) ?? 99, $0.name) < (order.firstIndex(of: $1.id) ?? 99, $1.name) }
+    }
+
+    // MARK: - Roles
+
+    static func roles(projectPath: String?) -> [String: AgentRole] {
+        // роли — только из файлов агентов: главный список ~/.claude/agents/harness-*.md, поверх — проектные
+        var map: [String: AgentRole] = [:]
+        func overlay(_ dir: String, scope: String) {
+            for f in mdFiles(in: dir) where (f as NSString).lastPathComponent.hasPrefix("harness-") {
+                guard let a = parseAgent(file: f, scope: scope) else { continue }
+                let key = String((f as NSString).lastPathComponent.dropFirst("harness-".count).dropLast(3))
+                var r = map[key] ?? a
+                r.name = a.name; r.description = a.description; r.prompt = a.prompt
+                r.engine = a.engine; r.model = a.model; r.file = f; r.scope = scope; r.id = key
+                map[key] = r
+            }
+        }
+        overlay(Paths.globalAgents, scope: "главный")
+        if let projectPath { overlay(projectPath + "/.claude/agents", scope: "проект") }
+        return map
+    }
+
+    /// Все агенты каталога (для экрана «Агенты»).
+    static func agents(in dir: String, scope: String) -> [AgentRole] {
+        mdFiles(in: dir).compactMap { parseAgent(file: $0, scope: scope) }
+    }
+
+    static func mdFiles(in dir: String) -> [String] {
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return items.filter { $0.hasSuffix(".md") }.sorted().map { dir + "/" + $0 }
+    }
+
+    static func parseAgent(file: String, scope: String) -> AgentRole? {
+        guard let text = try? String(contentsOfFile: file, encoding: .utf8) else { return nil }
+        var fm: [String: String] = [:]
+        var body = text
+        if text.hasPrefix("---") {
+            let parts = text.components(separatedBy: "\n---")
+            if parts.count >= 2 {
+                for line in parts[0].split(separator: "\n").dropFirst() {
+                    guard let i = line.firstIndex(of: ":") else { continue }
+                    let k = line[..<i].trimmingCharacters(in: .whitespaces)
+                    let v = line[line.index(after: i)...].trimmingCharacters(in: .whitespaces)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    fm[k] = v
+                }
+                body = parts.dropFirst().joined(separator: "\n---").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let base = ((file as NSString).lastPathComponent as NSString).deletingPathExtension
+        let engine = Engine(rawValue: fm["engine"] ?? "") ?? .claude
+        var model = fm["model"] ?? engine.defaultModel
+        if model == "inherit" { model = engine.defaultModel }
+        return AgentRole(id: base, name: fm["title"] ?? fm["name"] ?? base,
+                         description: fm["description"] ?? "", engine: engine, model: model,
+                         prompt: body, file: file, scope: scope)
+    }
+}

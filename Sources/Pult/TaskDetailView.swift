@@ -1,0 +1,1001 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct TaskDetailView: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var monitor: ProcessMonitor
+    let taskId: Int
+    let close: () -> Void
+    @State private var filterStage: String? = nil
+    @State private var message = ""
+    @State private var chatEngine: Engine = .claude
+    @State private var chatModel = ""
+    @State private var thread = ""
+    /// Лента внизу — тогда новые сообщения её докручивают; пролистал вверх почитать — не дёргаю.
+    @State private var stickToBottom = true
+    /// Страница задачи (как в Jira) вместо чатов; с доски открывается она.
+    @State private var page = false
+    @State private var confirmRemove: [String]? = nil
+    @State private var editingTitle = false
+    @State private var attachments: [URL] = []
+    @State private var pasteMonitor: Any?
+    @State private var dropHover = false
+    @FocusState private var composerFocused: Bool
+    @State private var titleDraft = ""
+    @State private var renamingThread: String?
+    @State private var threadDraft = ""          // "" — основной чат, иначе id дополнительного
+    @AppStorage(LayoutKeys.inspectorWidth) private var inspectorWidth = 360.0
+    @AppStorage(LayoutKeys.inspectorHidden) private var inspectorHidden = false
+
+    var body: some View {
+        if let t = store.task(taskId), let tpl = store.template(t.templateId) {
+            let roles = store.roles(for: t)
+            VStack(spacing: 0) {
+                header(t, tpl)
+                Divider().overlay(Palette.border)
+                // по центру — работа (лента + ввод), справа — отчёт и всё по задаче
+                HStack(spacing: 0) {
+                    if page {
+                        TaskActivityPage(task: t, template: tpl, roles: roles, openChat: { th in thread = th; page = false })
+                            .frame(maxWidth: .infinity)
+                    } else {
+                    VStack(spacing: 0) {
+                        feedColumn(t, tpl, roles)
+                        Divider().overlay(Palette.border)
+                        composer(t)
+                    }.frame(maxWidth: .infinity)
+                    }
+                    if !inspectorHidden {
+                        ResizeHandle(width: $inspectorWidth, range: 280...720, grows: -1)
+                        sideColumn(t, tpl, roles).frame(width: inspectorWidth)
+                            .transition(.move(edge: .trailing))
+                    }
+                }
+            }
+            .onAppear {
+                store.markSeen(t.id)
+                loadModel(t, thread)
+                restoreView(t)
+            }
+            .onChange(of: taskId) { _, id in
+                if let nt = store.task(id) { restoreView(nt) }
+            }
+            .onChange(of: page) { _, p in store.rememberView(taskId, thread: thread, page: p) }
+            .onChange(of: t.threads?.count) { _, _ in if thread.isEmpty, let th = teamThread(t) { thread = th } }
+            .onChange(of: store.feed(t.id).count) { _, _ in store.markSeen(t.id) }
+            .onChange(of: thread) { _, th in loadModel(t, th); store.rememberView(taskId, thread: th, page: page) }
+            .alert("Название чата", isPresented: Binding(get: { renamingThread != nil }, set: { if !$0 { renamingThread = nil } })) {
+                TextField("Название", text: $threadDraft)
+                Button("Готово") { if let th = renamingThread { store.renameThread(t.id, th, threadDraft) }; renamingThread = nil }
+                Button("Отмена", role: .cancel) { renamingThread = nil }
+            }
+            .alert("Удалить worktree?", isPresented: Binding(get: { confirmRemove != nil }, set: { if !$0 { confirmRemove = nil } })) {
+                Button("Удалить вместе с правками", role: .destructive) { store.removeWorktree(t.id); confirmRemove = nil }
+                Button("Отмена", role: .cancel) { confirmRemove = nil }
+            } message: {
+                Text(removeMessage)
+            }
+        }
+    }
+
+    /// Флоу «Команда»: работа идёт во вкладке обсуждения — открываем сразу её.
+    private var removeMessage: String {
+        let files = confirmRemove ?? []
+        let list = files.prefix(5).joined(separator: ", ") + (files.count > 5 ? "…" : "")
+        return "В worktree \(files.count) незакоммиченных файлов — они пропадут: \(list). Закоммиченное останется в ветке, история задачи — в Пульте и Обсидиане."
+    }
+
+    /// Вход в задачу: последний открытый в ней чат (и «Задача»/«Чаты», как было). Впервые — флоу «Команда» открывает
+    /// вкладку обсуждения; все чаты закрыты или открыл с доски — страница «Задача».
+    private func restoreView(_ t: TaskItem) {
+        let last = store.lastView(t.id)
+        let th = last?.thread ?? ""
+        thread = th.isEmpty || t.threads?.contains(where: { $0.id == th }) == true ? th : ""
+        if last == nil, let team = teamThread(t) { thread = team }
+        page = store.openAsPage || FeedRow.allClosed(t) || (last?.page ?? false)
+        store.openAsPage = false
+    }
+
+    private func teamThread(_ t: TaskItem) -> String? {
+        guard store.template(t.templateId)?.lead != nil else { return nil }
+        return t.threads?.first { $0.council == true }?.id
+    }
+
+    /// Каждый чат продолжается своей моделью.
+    private func loadModel(_ t: TaskItem, _ th: String) {
+        if th.isEmpty {
+            guard let c = t.stageModels?["chat"] else { return }
+            let p = c.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            chatEngine = Engine(rawValue: String(p[0])) ?? .claude
+            chatModel = p.count > 1 ? String(p[1]) : ""
+        } else if let x = t.threads?.first(where: { $0.id == th }) {
+            chatEngine = Engine(rawValue: x.engine) ?? .claude
+            chatModel = x.model
+        }
+    }
+
+    private func threadBusy(_ t: TaskItem, _ th: String) -> Bool {
+        store.threadActivity[AppStore.tkey(t.id, th)] != nil || (th.isEmpty && (store.activity[t.id] != nil || store.streaming[t.id] != nil))
+    }
+
+    /// Вкладки чатов задачи: Чат 1, Чат 2… — все в одном worktree, параллельно, любой можно закрыть и переключить в обсуждение.
+    private func threadBar(_ t: TaskItem, _ tpl: FlowTemplate) -> some View {
+        let threads = (t.threads ?? []).filter { $0.isOpen || $0.id == thread }
+        let closed = (t.threads ?? []).filter { !$0.isOpen }
+        let mainClosed = t.chatsClosedAt != nil && tpl.stages.isEmpty
+        let mainName = tpl.stages.isEmpty ? store.chatTitle(t, "") : "Флоу · " + store.chatTitle(t, "")
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if !mainClosed || thread.isEmpty {
+                    tab(t, "", mainName, engineOf(t, ""))
+                        .contextMenu { chatMenu(t, "", open: !mainClosed) }
+                }
+                ForEach(threads) { th in
+                    tab(t, th.id, th.title, Engine(rawValue: th.engine))
+                        .contextMenu { chatMenu(t, th.id, open: th.isOpen) }
+                }
+                if !closed.isEmpty || mainClosed {
+                    Menu {
+                        if mainClosed { Button(store.chatTitle(t, "") + (t.mainReport == nil ? "" : " · есть отчёт")) { thread = "" } }
+                        ForEach(closed) { th in
+                            Button(th.title + (th.report == nil ? "" : " · есть отчёт")) { thread = th.id }
+                        }
+                    } label: {
+                        Label("Закрытые · \(closed.count + (mainClosed ? 1 : 0))", systemImage: "archivebox").font(.system(size: 12))
+                    }.menuStyle(.borderlessButton).fixedSize().foregroundStyle(Palette.muted)
+                    .help("Закрытые чаты: переписка и отчёт остались в задаче. Открой, чтобы прочитать; напишешь в него — чат вернётся")
+                }
+                Button {
+                    thread = store.addThread(t.id, engine: chatEngine, model: chatModel)
+                } label: {
+                    Label("Чат", systemImage: "plus").font(.system(size: 12))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .overlay(Capsule().stroke(Palette.border, style: StrokeStyle(lineWidth: 1, dash: [3])))
+                        .contentShape(Capsule())
+                }.buttonStyle(.plain).foregroundStyle(Palette.muted)
+                .help("Ещё один чат в этой задаче: тот же worktree и ветка, своя модель, работает параллельно")
+                Button {
+                    thread = store.addCouncilThread(t.id)
+                } label: {
+                    Label("Обсуждение", systemImage: "person.3").font(.system(size: 12))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .overlay(Capsule().stroke(Palette.border, style: StrokeStyle(lineWidth: 1, dash: [3])))
+                        .contentShape(Capsule())
+                }.buttonStyle(.plain).foregroundStyle(Palette.muted)
+                .help("Вкладка-обсуждение: выбранный движок делает задание, остальные оценивают и предлагают правки — пока все не согласятся")
+            }.padding(.horizontal, 28).padding(.vertical, 8)
+        }
+    }
+
+    /// Правый клик по вкладке чата — одинаково для всех чатов, включая первый.
+    @ViewBuilder private func chatMenu(_ t: TaskItem, _ th: String, open: Bool) -> some View {
+        Button("Переименовать…") { threadDraft = store.chatTitle(t, th); renamingThread = th }
+        if store.isCouncil(t, th) { Button("Сделать обычным чатом") { store.setCouncil(t.id, th, false) } }
+        if !store.isCouncil(t, th) || store.isThree(t, th) { Button("Сделать обсуждением втроём (ведёт один)") { store.setCouncil(t.id, th, true) } }
+        if !store.isThree(t, th) { Button("Сделать «тремя мнениями»") { store.setCouncil(t.id, th, true, three: true) } }
+        Divider()
+        if open {
+            Button("Закрыть чат (отчёт останется в задаче)") {
+                if th.isEmpty { store.closeMainChat(t.id); if store.openChatCount(t.id) == 0, !store.chatBusy(t.id) { store.sweepTaskProcesses(t.id) } }
+                else { if thread == th { thread = "" }; store.closeThread(t.id, th) }
+            }
+        } else if !th.isEmpty {
+            Button("Вернуть чат") { store.reopenThread(t.id, th) }
+        } else {
+            Button("Вернуть чат") { store.update(t.id) { $0.chatsClosedAt = nil } }
+        }
+    }
+
+    /// Режим чата: обычный или «обсуждение втроём» — переключается прямо у поля ввода.
+    private func councilToggle(_ t: TaskItem) -> some View {
+        let on = store.isCouncil(t, thread), three = store.isThree(t, thread)
+        return Button { store.setCouncil(t.id, thread, !on) } label: {
+            Label(three ? "Три мнения" : (on ? "Обсуждение" : "Один"), systemImage: on ? "person.3.fill" : "person")
+                .font(.system(size: 11, weight: on ? .semibold : .regular))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(on ? Color(hex: 0x2A3040) : Color.clear, in: Capsule())
+                .overlay(Capsule().stroke(on ? Color(hex: 0x3A4A66) : Palette.border))
+                .contentShape(Capsule())
+        }.buttonStyle(.plain).foregroundStyle(on ? Palette.text : Palette.muted)
+        .help(three ? "Три мнения: все отвечают сами, потом вслепую оценивают друг друга. Нажми — обычный чат с одной моделью (режимы — правый клик по вкладке)"
+              : on ? "Обсуждение втроём: \(chatEngine.title) делает, остальные оценивают и правят. Нажми — обычный чат с одной моделью"
+                 : "Обычный чат с одной моделью. Нажми — обсуждение втроём: \(chatEngine.title) делает, остальные модели оценивают и правят")
+    }
+
+    private func engineOf(_ t: TaskItem, _ th: String) -> Engine? {
+        guard let c = t.stageModels?["chat"] else { return nil }
+        return Engine(rawValue: String(c.split(separator: ":").first ?? ""))
+    }
+
+    private func tab(_ t: TaskItem, _ id: String, _ title: String, _ engine: Engine?) -> some View {
+        let on = thread == id
+        let busy = threadBusy(t, id)
+        return Button { thread = id } label: {
+            HStack(spacing: 6) {
+                if busy { ProgressView().controlSize(.mini) }
+                else if store.isCouncil(t, id) { Image(systemName: "person.3.fill").font(.system(size: 9)).foregroundStyle(Palette.muted) }
+                else { Circle().fill((engine ?? .claude).color).frame(width: 6, height: 6) }
+                Text(title).font(.system(size: 12, weight: on ? .semibold : .regular))
+            }
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(on ? Color(hex: 0x2A3040) : Palette.card, in: Capsule())
+            .overlay(Capsule().stroke(on ? Color(hex: 0x3A4A66) : Palette.border))
+            .contentShape(Capsule())
+        }.buttonStyle(.plain)
+    }
+
+    // MARK: Header
+
+    private func header(_ t: TaskItem, _ tpl: FlowTemplate) -> some View {
+        let live = store.agents(for: t.id)
+        let load = monitor.totals(roots: live.map(\.pid))
+        return HStack(spacing: 12) {
+            Button("← Назад", action: close).buttonStyle(.plain).foregroundStyle(Palette.muted)
+            Picker("", selection: $page) {
+                Text("Задача").tag(true)
+                Text("Чаты").tag(false)
+            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            .help("Задача — описание и вся история работы (как в Jira); Чаты — переписка с моделями")
+            Text("\(store.project(t.projectId)?.name ?? "") · #\(t.id)").font(.system(size: 12)).foregroundStyle(Palette.muted)
+            if editingTitle {
+                TextField("Название", text: $titleDraft)
+                    .textFieldStyle(.plain).font(.system(size: 16, weight: .semibold))
+                    .onSubmit { store.renameTask(t.id, titleDraft); editingTitle = false }
+                    .onExitCommand { editingTitle = false }
+                    .layoutPriority(-1)
+            } else {
+                Text(t.title).font(.system(size: 16, weight: .semibold)).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
+                    .onTapGesture(count: 2) { titleDraft = t.title; editingTitle = true }
+                    .help("Двойной клик — переименовать")
+            }
+            Menu {
+                ForEach(store.templates) { x in Button(x.name) { store.changeTemplate(t.id, to: x.id) } }
+            } label: { Chip(text: tpl.name) }.menuStyle(.borderlessButton).fixedSize()
+            TaskBadges(task: t).fixedSize()
+            Spacer(minLength: 8)
+            if !live.isEmpty {
+                Text(String(format: "CPU %.0f%% · %@", load.cpu, formatBytes(load.rss))).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
+            }
+            if t.status == .running || t.status == .queue {
+                Button("Остановить задачу") { store.stop(t.id) }.tint(Palette.danger)
+            } else if t.status == .waiting && (t.waitReason == .stopped || t.waitReason == .error) {
+                Button("Продолжить") { store.resume(t.id) }
+            }
+            Menu {
+                if !t.worktree.isEmpty {
+                    Button("Открыть worktree в Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: t.worktree)) }
+                    Button("Удалить worktree…") {
+                        let d = store.dirtyFiles(t.id)
+                        if d.isEmpty { store.removeWorktree(t.id) } else { confirmRemove = d }
+                    }
+                }
+                Button("Удалить задачу", role: .destructive) { store.delete(t.id); close() }
+            } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
+            PanelToggle(systemImage: "sidebar.right", help: inspectorHidden ? "Показать панель задачи (⌥⌘0)" : "Скрыть панель задачи (⌥⌘0)") {
+                withAnimation(.easeOut(duration: 0.15)) { inspectorHidden.toggle() }
+            }
+        }
+        .padding(.horizontal, 24).frame(height: 56)
+    }
+
+    // MARK: Flow
+
+    private func flowColumn(_ t: TaskItem, _ tpl: FlowTemplate, _ roles: [String: AgentRole]) -> some View {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(tpl.stages.enumerated()), id: \.offset) { i, st in
+                    let s = i < t.stages.count ? t.stages[i] : StageState(stageId: st.id)
+                    let isNow = i == t.currentStage && (t.status == .running || t.status == .waiting)
+                    Button { filterStage = filterStage == st.id ? nil : st.id } label: {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                Circle().fill(s.status == "done" ? Color(hex: 0x1F3A2B) : (isNow ? (t.status == .waiting ? Palette.waiting : Palette.running) : Color(hex: 0x262A30)))
+                                Text("\(i + 1)").font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(s.status == "done" ? Palette.done : (isNow ? Color.black : Palette.muted))
+                            }.frame(width: 22, height: 22)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(st.name).font(.system(size: 13)).foregroundStyle(isNow || s.status == "done" ? Palette.text : Palette.muted)
+                                if s.round > 0 || !s.verdict.isEmpty {
+                                    Text([s.round > 0 ? "раунд \(s.round)/\(st.maxRounds)" : "", s.verdict].filter { !$0.isEmpty }.joined(separator: " · "))
+                                        .font(.system(size: 11)).foregroundStyle(Palette.faint)
+                                }
+                            }
+                            Spacer()
+                            stageModelMenu(t, st, roles)
+                            Avatar(seed: "pult-\(st.role)", size: 22, ring: isNow && t.status == .running ? Palette.running : nil)
+                                .opacity(s.status == "done" || isNow ? 1 : 0.45)
+                        }
+                        .padding(8)
+                        .background(filterStage == st.id ? Color(hex: 0x262A30) : (isNow ? Color(hex: 0x1C2840) : .clear), in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    if st.kind == "review", isNow, t.status == .running {
+                        debateBox(st, tpl, roles, round: s.round)
+                    }
+                    if i < tpl.stages.count - 1 {
+                        Rectangle().fill(Palette.border).frame(width: 2, height: 10).padding(.leading, 18)
+                    }
+                }
+                if filterStage != nil {
+                    Text("Лента отфильтрована по этапу — нажми ещё раз, чтобы снять").font(.system(size: 11)).foregroundStyle(Palette.faint).padding(.top, 10)
+                }
+            }
+    }
+
+    /// Движок и модель этапа в этой задаче: по умолчанию — из роли, можно смешивать Claude Code и Codex.
+    private func stageModelMenu(_ t: TaskItem, _ st: FlowStage, _ roles: [String: AgentRole]) -> some View {
+        let role = roles[st.role]
+        let override = t.stageModels?[st.id]
+        let parts = override?.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let engine = parts.flatMap { Engine(rawValue: String($0[0])) } ?? role?.engine ?? .claude
+        let model = parts.map { $0.count > 1 ? String($0[1]) : "" } ?? role?.model ?? ""
+        return Menu {
+            Button("Как в роли: \(role.map { "\($0.engine.title) · \(ModelCatalog.label($0.engine, $0.model))" } ?? "—")") {
+                store.setStageModel(t.id, stage: st.id, nil)
+            }
+            ForEach(Engine.allCases) { e in
+                Section(e.title) {
+                    Button("\(e.title) · по умолчанию") { store.setStageModel(t.id, stage: st.id, "\(e.rawValue):") }
+                    ForEach(ModelCatalog.models(e), id: \.value) { m in
+                        Button("\(e.title) · \(m.name)") { store.setStageModel(t.id, stage: st.id, "\(e.rawValue):\(m.value)") }
+                    }
+                }
+            }
+        } label: {
+            EngineBadge(engine: engine, label: model.isEmpty ? "\(engine.rawValue) · " : model)
+                .overlay(alignment: .topTrailing) { if override != nil { Circle().fill(Palette.waiting).frame(width: 5, height: 5).offset(x: 2, y: -2) } }
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("Модель этапа в этой задаче (точка — выбрана вручную)")
+    }
+
+    /// Расход задачи по агентам и моделям — как сообщили движки.
+    @ViewBuilder private func usageBlock(_ t: TaskItem, _ roles: [String: AgentRole]) -> some View {
+        let rows = store.usageRows(taskId: t.id)
+        if !rows.isEmpty {
+            let total = rows.reduce(TurnUsage()) { $0 + $1.usage }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("всего")
+                        .font(.system(size: 11)).foregroundStyle(Palette.faint)
+                    Spacer()
+                    Text(fmt(total.total) + " ток." + (total.costUsd.map { String(format: " · $%.2f", $0) } ?? "") + String(format: " · %.0f мин", total.seconds / 60))
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                }
+                ForEach(rows) { r in
+                    HStack(spacing: 6) {
+                        Avatar(seed: "pult-\(r.role)", size: 16)
+                        Text(roles[r.role]?.name ?? (r.role == "chat" ? "Чат" : r.role)).font(.system(size: 11)).frame(width: 90, alignment: .leading)
+                        Text("\(r.engine) · \(Engine(rawValue: r.engine).map { ModelCatalog.label($0, r.model) } ?? r.model)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted).lineLimit(1)
+                        Spacer()
+                        Text("\(r.turns)× · \(fmt(r.usage.total))").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    }
+                }
+            }
+        }
+    }
+
+    private func debateBox(_ st: FlowStage, _ tpl: FlowTemplate, _ roles: [String: AgentRole], round: Int) -> some View {
+        let author = tpl.stages.first { $0.id == st.reviews }?.role ?? "executor"
+        return HStack {
+            VStack(spacing: 4) { Avatar(seed: "pult-\(author)", size: 40, ring: Color(hex: 0x5A6069)); Text(roles[author]?.name.lowercased() ?? author).font(.system(size: 11)) }
+            Spacer()
+            VStack(spacing: 2) {
+                Image(systemName: "arrow.left.arrow.right").foregroundStyle(Palette.running)
+                Text("раунд \(max(round, 1))/\(st.maxRounds)").font(.system(size: 10)).foregroundStyle(Palette.muted)
+            }
+            Spacer()
+            VStack(spacing: 4) { Avatar(seed: "pult-\(st.role)", size: 40, ring: Palette.running); Text(roles[st.role]?.name.lowercased() ?? st.role).font(.system(size: 11)) }
+        }
+        .padding(10).padding(.leading, 24)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(hex: 0x3A4A66), style: StrokeStyle(lineWidth: 1, dash: [4])).padding(.leading, 24))
+        .padding(.vertical, 6)
+    }
+
+    // MARK: Feed — как обычный чат с моделью: мои сообщения справа, ответы слева, действия свёрнуты, внизу — что происходит сейчас
+
+    private enum Item: Identifiable {
+        case event(FeedEvent)
+        case tools([FeedEvent])
+        var id: UUID { switch self { case .event(let e): return e.id; case .tools(let l): return l[0].id } }
+    }
+
+    private func items(_ all: [FeedEvent]) -> [Item] {
+        var out: [Item] = []
+        for e in all where (e.thread ?? "") == thread && (filterStage == nil || e.stageId == filterStage || (e.stageId.isEmpty && e.kind == .human)) {
+            if e.kind == .tool {
+                if case .tools(let l) = out.last { out[out.count - 1] = .tools(l + [e]) } else { out.append(.tools([e])) }
+            } else {
+                out.append(.event(e))
+            }
+        }
+        return out
+    }
+
+    private func feedColumn(_ t: TaskItem, _ tpl: FlowTemplate, _ roles: [String: AgentRole]) -> some View {
+        let all = store.feed(t.id)
+        let list = items(all)
+        let k = AppStore.tkey(t.id, thread)
+        let stream: (role: String, text: String)? = thread.isEmpty ? store.streaming[t.id] : store.threadStreaming[k].map { ("chat", $0) }
+        let busy = threadBusy(t, thread)
+        let threadTitle = t.threads?.first { $0.id == thread }?.title
+        // события только этого чата: работа других чатов задачи не должна прокручивать открытый
+        let mine = all.filter { ($0.thread ?? "") == thread }
+        return VStack(spacing: 0) {
+        if !(t.threads ?? []).isEmpty || tpl.stages.isEmpty {
+            threadBar(t, tpl)
+            Divider().overlay(Palette.border)
+        }
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(list) { it in
+                        switch it {
+                        case .event(let e): FeedRow(event: e, roles: roles, onDiscuss: e.kind == .agent || e.kind == .chat ? { ev in
+                            let text = AppStore.cleanAgentText(ev.text)
+                            if let th = store.startCouncil(t.id, topic: text, author: Engine(rawValue: ev.engine) ?? .claude, work: text) { thread = th }
+                        } : nil).id(e.id)
+                        case .tools(let l): ToolGroup(events: l, live: stream == nil && busy && l.last?.id == list.last?.id).id(l[0].id)
+                        }
+                    }
+                    if let s = stream {
+                        AgentMessage(seed: "pult-\(s.role)", name: threadTitle ?? roles[s.role]?.name ?? (s.role == "chat" ? "Чат" : s.role), badge: nil,
+                                     time: nil, text: AppStore.cleanAgentText(s.text.replacingOccurrences(of: "\u{1}", with: "")), live: true)
+                            .id("stream")
+                    }
+                    ActivityRow(task: t, roles: roles, thread: thread).id("activity")
+                    if list.isEmpty && (!thread.isEmpty || store.isCouncil(t, thread)) {
+                        Text(store.isThree(t, thread)
+                             ? "Три мнения: напиши вопрос. Claude, Codex и Gemini ответят независимо (только чтение, друг друга не видят), потом каждый вслепую оценит чужие ответы — под буквами, без авторов. Лучший ответ дописывает итог с подтверждёнными находками остальных; оценки идут в «Рейтинг моделей», пункты — в «Решения»."
+                             : store.isCouncil(t, thread)
+                             ? "Обсуждение втроём: напиши задание. Исполнитель (движок в поле ввода) делает работу, остальные ставят оценку и предлагают правки, исполнитель их вносит или отклоняет с доводами, проверяющие разбирают и правки друг друга — пока все не примут работу. Итог и общие пункты попадут в «Решения»."
+                             : "Новый чат в этой задаче: тот же worktree и ветка, что у остальных чатов. Модель получит всё дело задачи, включая то, что делают остальные чаты.")
+                            .font(.system(size: 12)).foregroundStyle(Palette.faint).frame(maxWidth: .infinity).padding(.top, 40)
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .padding(.horizontal, 28).padding(.vertical, 20)
+                .frame(maxWidth: 880).frame(maxWidth: .infinity)
+            }
+            .trackBottom($stickToBottom)
+            .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: mine.count) { _, _ in
+                // своё сообщение — всегда вниз; ответы и действия модели — только если я и так внизу
+                guard stickToBottom || mine.last?.role == "me" else { return }
+                stickToBottom = true
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: stream?.text.count ?? 0) { _, _ in if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: ((thread.isEmpty ? store.activity[t.id]?.text : nil) ?? store.threadActivity[k]?.text) ?? "") { _, _ in if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: thread) { _, _ in stickToBottom = true; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { proxy.scrollTo("bottom", anchor: .bottom) } }
+        }
+        }
+    }
+
+    // MARK: Side: wait / summary / decisions / chat
+
+    /// «Детали» на странице задачи: поля как в Jira.
+    private func details(_ t: TaskItem, _ tpl: FlowTemplate) -> some View {
+        let df = DateFormatter(); df.locale = Locale(identifier: "ru"); df.dateFormat = "d MMM yyyy, HH:mm"
+        let feed = store.feed(t.id)
+        let chats = 1 + (t.threads?.filter(\.isOpen).count ?? 0)
+        let closedChats = t.threads?.filter { !$0.isOpen }.count ?? 0
+        let comments = feed.filter { $0.kind == .comment }.count
+        let rows: [(String, String)] = [
+            ("Статус", t.status.title + (tpl.stages.isEmpty || t.currentStage >= tpl.stages.count || t.status == .done ? "" : " · \(tpl.stages[t.currentStage].name)")),
+            ("Проект", store.project(t.projectId)?.name ?? "—"),
+            ("Флоу", tpl.name),
+            ("Источник", t.linear.map { "Linear \($0.identifier)" } ?? t.source),
+            ("Ветка", t.branch.isEmpty ? "—" : t.branch),
+            ("Чатов", "\(chats)\(closedChats > 0 ? " · закрытых \(closedChats)" : "")\(comments > 0 ? " · комментариев \(comments)" : "")"),
+            ("Создана", df.string(from: t.createdAt)),
+            ("Обновлена", df.string(from: max(t.updatedAt, feed.last?.ts ?? t.updatedAt))),
+        ]
+        return VStack(alignment: .leading, spacing: 6) {
+            SectionTitle(text: "Детали")
+            ForEach(rows, id: \.0) { r in
+                HStack(alignment: .top) {
+                    Text(r.0).font(.system(size: 12)).foregroundStyle(Palette.muted).frame(width: 90, alignment: .leading)
+                    Text(r.1).font(.system(size: 12)).foregroundStyle(Palette.text).textSelection(.enabled).lineLimit(2)
+                }
+            }
+        }
+    }
+
+    private func sideColumn(_ t: TaskItem, _ tpl: FlowTemplate, _ roles: [String: AgentRole]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if page { details(t, tpl) }
+                if t.status == .waiting && t.waitReason != .external {
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionTitle(text: waitTitle(t.waitReason))
+                        Text(t.waitText).font(.system(size: 12)).foregroundStyle(Palette.waiting).textSelection(.enabled)
+                        if t.waitReason == .acceptance {
+                            Button("Принять работу") { store.accept(t.id) }.buttonStyle(.borderedProminent).tint(Palette.waiting)
+                        }
+                    }
+                    .padding(12).background(Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: 0x5A4520)))
+                }
+                CollapsibleSection(id: "report", title: "Отчёт") {
+                    Text(t.summary.isEmpty ? "Появится после этапа «Итог». Задача не закроется без него." : t.summary)
+                        .font(.system(size: 12)).foregroundStyle(t.summary.isEmpty ? Palette.muted : Palette.text).textSelection(.enabled)
+                    if !t.decisions.isEmpty {
+                        SectionTitle(text: "Решения").padding(.top, 4)
+                        ForEach(t.decisions) { d in
+                            (Text(d.status).foregroundColor(d.status == "спор" ? Palette.waiting : Palette.done) + Text(" · \(d.text) ") + Text("(\(d.source))").foregroundColor(Palette.faint))
+                                .font(.system(size: 12)).lineLimit(5)
+                        }
+                    }
+                }
+                if !(t.scores ?? []).isEmpty || !store.unjudgedSteps(t.id).isEmpty {
+                    CollapsibleSection(id: "scores", title: "Оценки моделей") { TaskScoresPanel(task: t) }
+                }
+                if !store.usageRows(taskId: t.id).isEmpty {
+                    CollapsibleSection(id: "usage", title: "Расход") { usageBlock(t, roles) }
+                }
+                CollapsibleSection(id: "flow", title: tpl.stages.isEmpty ? "Флоу" : "Флоу «\(tpl.name)»") {
+                    if tpl.stages.isEmpty {
+                        Text("Чат без флоу — работаешь с моделью сам. Флоу можно запустить ниже.").font(.system(size: 12)).foregroundStyle(Palette.muted)
+                    } else {
+                        flowColumn(t, tpl, roles)
+                    }
+                }
+                if !t.branch.isEmpty {
+                    CollapsibleSection(id: "pr", title: "PR, стенд, сервер") { TaskPRServerPanel(task: t, onThread: { thread = $0 }) }
+                }
+                CollapsibleSection(id: "source", title: t.linear != nil ? "Задача · Linear" : (t.request != nil ? "Запрос" : "Задача")) {
+                    TaskSourcePanel(task: t).id(t.id)
+                }
+                if !t.branch.isEmpty {
+                    CollapsibleSection(id: "branch", title: "Ветка и worktree") {
+                        Text(t.branch).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                        Text(t.worktree).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.faint).textSelection(.enabled)
+                    }
+                }
+            }.padding(18)
+        }
+    }
+
+    private func waitTitle(_ r: WaitReason?) -> String {
+        switch r {
+        case .question: return "Агент спрашивает"
+        case .dispute: return "Рассуди спор"
+        case .acceptance: return "Приёмка"
+        case .error: return "Упало"
+        case .stopped: return "Остановлено"
+        case .external: return "Запрос ко мне"
+        case nil: return "Ждёт меня"
+        }
+    }
+
+    /// Поле растёт вместе с текстом: от двух строк до ~8.
+    private var composerHeight: CGFloat {
+        let lines = message.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + 1 + $1.count / 90 }
+        return min(170, max(44, CGFloat(lines) * 19 + 8))
+    }
+
+    private func send(_ t: TaskItem, answering: Bool) {
+        var m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !m.isEmpty || !attachments.isEmpty else { return }
+        if m.isEmpty { m = attachments.count == 1 ? "Посмотри скрин" : "Посмотри скрины" }
+        if answering && thread.isEmpty {
+            // ответ флоу — текстом; скрины агенты откроют по путям (Read умеет картинки)
+            let paths = attachments.map(\.path).joined(separator: "\n")
+            store.answer(t.id, text: attachments.isEmpty ? m : m + "\n\nСкрины (открой Read):\n" + paths)
+        } else if store.isCouncil(t, thread) {
+            store.chat(t.id, text: m, engine: chatEngine, model: chatModel, thread: thread)   // chat() сам отдаст в обсуждение
+        } else {
+            store.chat(t.id, text: m, engine: chatEngine, model: chatModel, thread: thread, images: attachments)
+        }
+        message = ""
+        attachments = []
+    }
+
+    /// ⌘V со скрином в буфере — прикрепить картинку (текст вставляется как обычно). keyCode 9 — клавиша V в любой раскладке.
+    private func installPasteMonitor(_ taskId: Int) {
+        guard pasteMonitor == nil else { return }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            guard composerFocused, e.keyCode == 9, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return e }
+            let imgs = Attachments.fromPasteboard(taskId: taskId)
+            guard !imgs.isEmpty else { return e }
+            attachments += imgs
+            return nil
+        }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider], _ taskId: Int) -> Bool {
+        var used = false
+        for p in providers {
+            if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                used = true
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
+                    DispatchQueue.main.async { if let a = Attachments.save(fileURL: url, taskId: taskId) { attachments.append(a) } }
+                }
+            } else if p.canLoadObject(ofClass: NSImage.self) {
+                used = true
+                _ = p.loadObject(ofClass: NSImage.self) { img, _ in
+                    guard let img = img as? NSImage else { return }
+                    DispatchQueue.main.async { if let a = Attachments.save(img, taskId: taskId) { attachments.append(a) } }
+                }
+            }
+        }
+        return used
+    }
+
+    /// Поле ввода как в чат-приложениях: ⏎ — отправить, ⇧⏎ — новая строка; движок и модель — прямо под текстом.
+    private func composer(_ t: TaskItem) -> some View {
+        let answering = thread.isEmpty && t.status == .waiting && t.waitReason != .acceptance && t.waitReason != .external
+        let busy = threadBusy(t, thread)
+        let empty = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            if answering {
+                Label("Агенты ждут ответа — он уйдёт в задачу, флоу продолжится", systemImage: "arrowshape.turn.up.left.fill")
+                    .font(.system(size: 11)).foregroundStyle(Palette.waiting)
+            }
+            VStack(spacing: 0) {
+                if !attachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(attachments, id: \.self) { u in
+                                ImageThumb(path: u.path, height: 64) { attachments.removeAll { $0 == u } }
+                            }
+                        }.padding(.horizontal, 12).padding(.top, 10)
+                    }
+                }
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $message).font(.system(size: 14))
+                        .focused($composerFocused)
+                        .scrollContentBackground(.hidden)
+                        .frame(height: composerHeight)
+                        .padding(.horizontal, 10).padding(.top, 10)
+                        .onKeyPress(keys: [.return]) { press in
+                            if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
+                            send(t, answering: answering)
+                            return .handled
+                        }
+                    if message.isEmpty {
+                        Text(answering ? "Ответ агентам…" : (store.isThree(t, thread) ? "Вопрос — Claude, Codex и Gemini ответят независимо и вслепую оценят друг друга" : store.isCouncil(t, thread) ? "Задание — \(chatEngine.title) сделает, остальные оценят и предложат правки, пока все не согласятся" : (busy ? "Модель работает — можно написать следующее сообщение" : "Сообщение модели… скрин — ⌘V или перетащи сюда")))
+                            .font(.system(size: 14)).foregroundStyle(Palette.faint).padding(.horizontal, 15).padding(.top, 10).allowsHitTesting(false)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button { attachments += Attachments.pick(taskId: t.id) } label: {
+                        Image(systemName: "paperclip").font(.system(size: 13)).frame(width: 24, height: 24).contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(Palette.muted).help("Прикрепить картинку (или ⌘V скрин, или перетащи файл)")
+                    if !answering {
+                        Picker("", selection: $chatEngine) { ForEach(Engine.allCases) { Text($0.title).tag($0) } }
+                            .labelsHidden().pickerStyle(.menu).fixedSize()
+                            .onChange(of: chatEngine) { _, e in if !ModelCatalog.models(e).contains(where: { $0.value == chatModel }) { chatModel = "" } }
+                        ModelPicker(engine: chatEngine, model: $chatModel).fixedSize()
+                        councilToggle(t)
+                    }
+                    Spacer()
+                    Text("⏎ отправить · ⇧⏎ строка").font(.system(size: 10)).foregroundStyle(Palette.faint)
+                    if busy && empty && (t.status == .running || t.status == .queue) {
+                        Button { if thread.isEmpty { store.stop(t.id) } else { store.stopThread(t.id, thread) } } label: {
+                            Image(systemName: "stop.fill").font(.system(size: 11)).frame(width: 28, height: 28)
+                                .background(Palette.danger.opacity(0.85), in: Circle()).foregroundStyle(.white)
+                        }.buttonStyle(.plain).help("Остановить")
+                    } else {
+                        Button { send(t, answering: answering) } label: {
+                            Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).frame(width: 28, height: 28)
+                                .background(empty ? Color(hex: 0x3A3F47) : Palette.running, in: Circle()).foregroundStyle(.white)
+                        }.buttonStyle(.plain).disabled(empty).keyboardShortcut(.return, modifiers: .command).help("Отправить")
+                    }
+                }.padding(.horizontal, 10).padding(.bottom, 8).padding(.top, 2)
+            }
+            .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(dropHover ? Palette.running : (answering ? Color(hex: 0x5A4520) : Color(hex: 0x30353D)), lineWidth: dropHover ? 2 : 1))
+            .onDrop(of: [.fileURL, .image], isTargeted: $dropHover) { handleDrop($0, t.id) }
+        }
+        .padding(.horizontal, 28).padding(.vertical, 14)
+        .frame(maxWidth: 880).frame(maxWidth: .infinity)
+        .onAppear { installPasteMonitor(t.id) }
+        .onDisappear { if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil } }
+    }
+
+}
+
+struct FeedRow: View {
+    let event: FeedEvent
+    let roles: [String: AgentRole]
+    /// «Обсудить втроём» на ответе агента; nil — кнопки нет.
+    var onDiscuss: ((FeedEvent) -> Void)? = nil
+    static let df: DateFormatter = { let d = DateFormatter(); d.dateFormat = "HH:mm"; return d }()
+
+    var body: some View {
+        switch event.kind {
+        case .stage:
+            HStack(spacing: 10) {
+                Rectangle().fill(Palette.border).frame(height: 1)
+                Text(event.text.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(Palette.faint).fixedSize()
+                Rectangle().fill(Palette.border).frame(height: 1)
+            }.padding(.top, 6)
+        case .system:
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 10)).foregroundStyle(Palette.faint)
+                Text(event.text).font(.system(size: 11)).foregroundStyle(Palette.faint).textSelection(.enabled).lineLimit(3)
+            }.frame(maxWidth: .infinity, alignment: .center)
+        case .error:
+            Label(event.text, systemImage: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Palette.danger)
+                .textSelection(.enabled).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        case .tool:
+            ToolGroup(events: [event], live: false)
+        case .verdict:
+            HStack(spacing: 8) {
+                Avatar(seed: "pult-\(event.role)", size: 20)
+                Text("вердикт · раунд \(event.round): \(event.text)").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(event.text == "ПРИНЯТО" ? Palette.done : Palette.waiting)
+            }
+        case .human:
+            HStack {
+                Spacer(minLength: 120)
+                VStack(alignment: .trailing, spacing: 4) {
+                    if let imgs = event.images, !imgs.isEmpty {
+                        HStack(spacing: 6) { ForEach(imgs, id: \.self) { ImageThumb(path: $0, height: 160) } }
+                    }
+                    Text(event.text).font(.system(size: 14)).foregroundStyle(Palette.text).textSelection(.enabled)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Color(hex: 0x26324A), in: RoundedRectangle(cornerRadius: 16))
+                    Text(Self.df.string(from: event.ts)).font(.system(size: 10)).foregroundStyle(Palette.faint)
+                }
+            }
+        case .question:
+            AgentMessage(seed: "pult-\(event.role)", name: "\(roles[event.role]?.name ?? event.role) спрашивает", badge: nil,
+                         time: event.ts, text: event.text, live: false, tint: Palette.waiting)
+        case .comment:
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "text.bubble").font(.system(size: 11)).foregroundStyle(Palette.waiting)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Комментарий · \(Self.df.string(from: event.ts))").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.waiting)
+                    Text(event.text).font(.system(size: 13)).foregroundStyle(Palette.text).textSelection(.enabled)
+                }
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
+        case .agent, .chat:
+            let name = Self.author(event, roles)
+            AgentMessage(seed: event.role.hasPrefix("council") && event.role != "council-summary" ? "pult-council-\(event.engine)" : "pult-\(event.role)", name: name,
+                         badge: (Engine(rawValue: event.engine) ?? .claude, event.model.isEmpty ? "" : (ModelCatalog.models(Engine(rawValue: event.engine) ?? .claude).first { $0.value == event.model }?.name ?? event.model)),
+                         time: event.ts, text: AppStore.cleanAgentText(event.text), live: false, round: event.round, usage: event.usage,
+                         onDiscuss: onDiscuss.map { f in { f(event) } })
+        }
+    }
+
+    /// Кто написал запись: «Ты», роль флоу, «Чат», участник обсуждения.
+    /// Все чаты задачи закрыты — открываем страницу «Задача» с отчётами, а не пустые чаты.
+    static func allClosed(_ t: TaskItem) -> Bool {
+        t.chatsClosedAt != nil && !(t.threads ?? []).contains(where: \.isOpen)
+    }
+
+    static func author(_ e: FeedEvent, _ roles: [String: AgentRole]) -> String {
+        let eng = Engine(rawValue: e.engine) ?? .claude
+        switch e.kind {
+        case .human, .comment: return "Ты"
+        case .question: return "\(roles[e.role]?.name ?? e.role) спрашивает"
+        default: break
+        }
+        switch e.role {
+        case "council": return eng.title
+        case "council-author": return "\(eng.title) · исполнитель"
+        case "council-review": return "\(eng.title) · оценка"
+        case "council-answer": return "\(eng.title) · ответ"
+        case "council-judge": return "\(eng.title) · оценка вслепую"
+        case "council-summary": return "Итог обсуждения"
+        case "chat-report": return "Отчёт чата"
+        default: return e.kind == .chat ? "Чат · \(eng.title)" : (roles[e.role]?.name ?? e.role)
+        }
+    }
+
+    private var icon: String {
+        let t = event.text
+        if t.hasPrefix("Worktree готово") { return "checkmark.circle" }
+        if t.contains("worktree") || t.contains("Worktree") { return "arrow.triangle.branch" }
+        if t.hasPrefix("Linear") { return "link" }
+        return "circle.fill"
+    }
+}
+
+/// Ответ модели: аватар и имя сверху, текст без карточки — как в чат-приложениях.
+struct AgentMessage: View {
+    let seed: String
+    let name: String
+    let badge: (Engine, String)?
+    let time: Date?
+    let text: String
+    let live: Bool
+    var tint: Color? = nil
+    var round: Int = 0
+    var usage: TurnUsage? = nil
+    var onDiscuss: (() -> Void)? = nil
+    @State private var hover = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Avatar(seed: seed, size: 24, ring: live ? Palette.running : nil)
+                Text(name).font(.system(size: 13, weight: .semibold)).foregroundStyle(tint ?? Palette.text)
+                if let b = badge, !b.1.isEmpty { EngineBadge(engine: b.0, label: b.1) }
+                if round > 0 { Text("раунд \(round)").font(.system(size: 11)).foregroundStyle(Palette.faint) }
+                Spacer()
+                if let onDiscuss, hover {
+                    Button(action: onDiscuss) {
+                        Label("Обсудить втроём", systemImage: "person.3").font(.system(size: 11))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color(hex: 0x262A30), in: Capsule())
+                    }.buttonStyle(.plain).foregroundStyle(Palette.text)
+                    .help("Остальные агенты оценят этот ответ и предложат правки, автор их внесёт или отклонит — пока все не согласятся")
+                }
+                if let u = usage {
+                    Text("\(fmt(u.total)) ток.\(u.costUsd.map { String(format: " · $%.2f", $0) } ?? "") · \(Int(u.seconds)) с")
+                        .font(.system(size: 10)).foregroundStyle(Palette.faint)
+                }
+                if let time { Text(FeedRow.df.string(from: time)).font(.system(size: 10)).foregroundStyle(Palette.faint) }
+            }
+            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text)
+                .padding(.leading, 32)
+                .padding(tint == nil ? 0 : 10)
+                .background(tint == nil ? Color.clear : Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+    }
+}
+
+/// Подряд идущие действия модели (чтение файлов, команды) — одной свёрнутой строкой, раскрываются по клику.
+struct ToolGroup: View {
+    let events: [FeedEvent]
+    let live: Bool
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "wrench.and.screwdriver").font(.system(size: 10))
+                    Text(events.count == 1 ? events[0].text : "\(events.count) действий · \(events.last!.text)")
+                        .font(.system(size: 12)).lineLimit(1)
+                }
+                .foregroundStyle(Palette.muted)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Color(hex: 0x1C1F24), in: Capsule())
+                .contentShape(Capsule())
+            }.buttonStyle(.plain)
+            if open {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(events) { e in
+                        Text(e.text).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted).lineLimit(2).textSelection(.enabled)
+                    }
+                }.padding(.leading, 30)
+            }
+        }.padding(.leading, 32)
+    }
+}
+
+/// Внизу ленты — что происходит прямо сейчас, со временем: готовлю worktree → запускаю движок → думает → читает файл → пишет ответ.
+struct ActivityRow: View {
+    @EnvironmentObject var store: AppStore
+    let task: TaskItem
+    let roles: [String: AgentRole]
+    var thread = ""
+
+    var body: some View {
+        let a = thread.isEmpty ? (store.activity[task.id] ?? store.threadActivity[AppStore.tkey(task.id, "")]) : store.threadActivity[AppStore.tkey(task.id, thread)]
+        let setup = store.settingUp.contains(task.id) && (thread.isEmpty || a != nil)
+        let isFlow = !(store.template(task.templateId)?.stages.isEmpty ?? true)
+        let flowRunning = thread.isEmpty && isFlow && a == nil && (task.status == .running || task.status == .queue) && store.streaming[task.id] == nil
+        if a != nil || setup || flowRunning {
+            let text: String = {
+                if let a { return a.text }
+                if setup { return "Готовлю worktree: env-файлы и пакеты" }
+                if task.status == .queue { return "В очереди" }
+                let live = store.agents(for: task.id).first
+                return live.map { "\($0.roleName) работает" } ?? "Агенты работают"
+            }()
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(text).font(.system(size: 13)).foregroundStyle(Palette.running).lineLimit(1)
+                    if let since = a?.since {
+                        Text(Self.elapsed(ctx.date.timeIntervalSince(since))).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.faint)
+                    }
+                }
+            }
+            .padding(.leading, 32)
+        }
+    }
+
+    static func elapsed(_ s: TimeInterval) -> String {
+        let n = Int(s)
+        return n < 60 ? "\(n) с" : "\(n / 60) мин \(n % 60) с"
+    }
+}
+
+/// Markdown ответа модели: заголовки, списки, цитаты, блоки кода; внутри строк — жирный, `код`, ссылки.
+struct MarkdownText: View {
+    let text: String
+    var size: CGFloat = 14
+
+    private enum Block: Hashable { case para(String), heading(String, Int), bullet(String, String), quote(String), code(String) }
+
+    private var blocks: [Block] {
+        var out: [Block] = []
+        var para: [String] = []
+        var code: [String]? = nil
+        func flush() { if !para.isEmpty { out.append(.para(para.joined(separator: "\n"))); para = [] } }
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") {
+                if let c = code { out.append(.code(c.joined(separator: "\n"))); code = nil } else { flush(); code = [] }
+                continue
+            }
+            if code != nil { code!.append(raw); continue }
+            if line.isEmpty { flush(); continue }
+            if let r = line.range(of: #"^#{1,4} "#, options: .regularExpression) {
+                flush(); out.append(.heading(String(line[r.upperBound...]), line.distance(from: line.startIndex, to: r.upperBound) - 1)); continue
+            }
+            if let r = line.range(of: #"^([-*•]|\d+[.)]) "#, options: .regularExpression) {
+                flush()
+                let mark = String(line[r]).trimmingCharacters(in: .whitespaces)
+                out.append(.bullet(mark == "-" || mark == "*" ? "•" : mark, String(line[r.upperBound...]))); continue
+            }
+            if line.hasPrefix(">") { flush(); out.append(.quote(String(line.dropFirst()).trimmingCharacters(in: .whitespaces))); continue }
+            para.append(raw)
+        }
+        if let c = code { out.append(.code(c.joined(separator: "\n"))) }
+        flush()
+        return out
+    }
+
+    private func inline(_ s: String) -> Text {
+        if let a = try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) { return Text(a) }
+        return Text(s)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in
+                switch b {
+                case .para(let s):
+                    inline(s).font(.system(size: size)).lineSpacing(3)
+                case .heading(let s, let level):
+                    inline(s).font(.system(size: level <= 2 ? size + 2 : size, weight: .semibold)).padding(.top, 4)
+                case .bullet(let mark, let s):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(mark).font(.system(size: size)).foregroundStyle(Palette.muted).frame(minWidth: 14, alignment: .trailing)
+                        inline(s).font(.system(size: size)).lineSpacing(3)
+                    }
+                case .quote(let s):
+                    inline(s).font(.system(size: size - 1)).foregroundStyle(Palette.muted)
+                        .padding(.leading, 10).overlay(alignment: .leading) { Rectangle().fill(Palette.border).frame(width: 2) }
+                case .code(let s):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(s).font(.system(size: size - 2, design: .monospaced)).padding(10)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(hex: 0x15171B), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.border))
+                }
+            }
+        }
+        .foregroundStyle(Color(hex: 0xD6DAE0))
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private extension View {
+    /// Лента прокручена до низа (с запасом 80 pt)? На macOS 14 — считаем, что да (прежнее поведение).
+    @ViewBuilder func trackBottom(_ atBottom: Binding<Bool>) -> some View {
+        if #available(macOS 15.0, *) {
+            onScrollGeometryChange(for: Bool.self) { g in
+                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 80
+            } action: { _, v in atBottom.wrappedValue = v }
+        } else {
+            self
+        }
+    }
+}

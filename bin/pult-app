@@ -1,0 +1,11 @@
+#!/bin/bash
+# Запуск Пульта из терминала (наследует права терминала: доступ к файлам, Keychain).
+# Pult.app из Finder при первом запуске спросит доступ к «Документам» — это решаешь ты.
+set -e
+cd "$(dirname "$0")/.."
+[ -x .build/release/Pult ] || swift build -c release
+if pgrep -f "release/Pult$" >/dev/null || pgrep -f "Pult.app/Contents/MacOS/Pult" >/dev/null; then
+  echo "Пульт уже запущен"; exit 0
+fi
+nohup .build/release/Pult >/dev/null 2>&1 &
+echo "Пульт запущен (pid $!)"

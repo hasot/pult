@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Один dev-сервер на задачу Пульта — общий для всех её чатов и агентов.
+
+  pult-server start [--] <команда>      поднять сервер (из корня worktree) или вернуть адрес уже запущенного
+  pult-server restart [--] [<команда>]  перезапустить (можно с другой командой)
+  pult-server status                    что запущено и на каких портах
+  pult-server log [-n 80]               хвост лога сервера
+  pult-server stop                      остановить
+
+Задача и worktree берутся из окружения агента (PULT_TASK, PULT_WORKTREE, PORT) — их ставит Пульт.
+Сервер живёт отдельно от агента: закрылся чат — сервер остался для остальных. Лишние и простаивающие
+серверы гасит сам Пульт (лимит и простой — в настройках «Нагрузка» в сайдбаре).
+"""
+import fcntl, json, os, signal, subprocess, sys, time
+
+SUPPORT = os.environ.get("PULT_SUPPORT") or os.path.expanduser("~/Library/Application Support/Pult")
+SETTINGS = os.path.join(SUPPORT, "servers.json")
+
+
+def settings():
+    s = {"enabled": True, "max": 2, "idleMinutes": 30}
+    try:
+        s.update(json.load(open(SETTINGS)))
+    except Exception:
+        pass
+    return s
+
+
+def task_dir(task):
+    return os.path.join(SUPPORT, "tasks", str(task))
+
+
+def info_path(task):
+    return os.path.join(task_dir(task), "server.json")
+
+
+def log_path(task):
+    return os.path.join(task_dir(task), "server.log")
+
+
+def read_info(task):
+    try:
+        return json.load(open(info_path(task)))
+    except Exception:
+        return None
+
+
+def alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def group_pids(pgid):
+    out = subprocess.run(["pgrep", "-g", str(pgid)], capture_output=True, text=True).stdout
+    return [p for p in out.split() if p.isdigit()]
+
+
+def listening(pgid):
+    pids = group_pids(pgid)
+    if not pids:
+        return []
+    out = subprocess.run(["lsof", "-nP", "-a", "-p", ",".join(pids), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                         capture_output=True, text=True).stdout
+    ports = set()
+    for line in out.splitlines():
+        if line.startswith("n") and ":" in line:
+            p = line.rsplit(":", 1)[1]
+            if p.isdigit():
+                ports.add(int(p))
+    return sorted(ports)
+
+
+def stop_group(task, why=None):
+    info = read_info(task)
+    if info and alive(info["pgid"]):
+        try:
+            os.killpg(info["pgid"], signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not alive(info["pgid"]):
+                break
+            time.sleep(0.25)
+        if alive(info["pgid"]):
+            try:
+                os.killpg(info["pgid"], signal.SIGKILL)
+            except OSError:
+                pass
+        if why:
+            print(why)
+    try:
+        os.remove(info_path(task))
+    except FileNotFoundError:
+        pass
+
+
+def lock(task):
+    """Один start/restart/stop на задачу за раз: агенты обсуждения зовут start параллельно, второй ждёт первого
+    и получает уже поднятый сервер, а не запускает свой. Блокировка снимается сама, если процесс умер."""
+    os.makedirs(task_dir(task), exist_ok=True)
+    f = open(os.path.join(task_dir(task), "server.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Сервер задачи сейчас запускает другой агент — жду его…", flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def worktree():
+    return os.environ.get("PULT_WORKTREE") or subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip() or os.getcwd()
+
+
+def stray_listeners(wt):
+    """Серверы, поднятые в обход pult-server: слушают TCP и работают из этого worktree (или заняли порт задачи)."""
+    out = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"], capture_output=True, text=True).stdout
+    ports, pid = {}, None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n") and ":" in line and pid:
+            p = line.rsplit(":", 1)[1]
+            if p.isdigit():
+                ports.setdefault(pid, set()).add(int(p))
+    if not ports:
+        return []
+    out = subprocess.run(["lsof", "-a", "-d", "cwd", "-p", ",".join(ports), "-Fpn"], capture_output=True, text=True).stdout
+    cwd, pid = {}, None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n") and pid:
+            cwd[pid] = line[1:]
+    wt = os.path.realpath(wt)
+    task_port = int(os.environ["PORT"]) if os.environ.get("PORT", "").isdigit() else None
+    found = []
+    for pid, ps in ports.items():
+        d = os.path.realpath(cwd[pid]) if cwd.get(pid) else ""
+        if (d and (d == wt or d.startswith(wt + os.sep))) or task_port in ps:
+            found.append((pid, sorted(ps), d))
+    return found
+
+
+def all_running():
+    base = os.path.join(SUPPORT, "tasks")
+    out = []
+    for name in os.listdir(base) if os.path.isdir(base) else []:
+        info = read_info(name)
+        if info and alive(info["pgid"]):
+            out.append((name, info))
+    return out
+
+
+def touch(task):
+    try:
+        os.utime(info_path(task))
+    except OSError:
+        pass
+
+
+def describe(info, ports):
+    urls = ", ".join(f"http://localhost:{p}" for p in ports) or "порт ещё не открыт"
+    return f"{urls}  ·  `{info['cmd']}`  ·  лог: {info['log']}"
+
+
+def wait_ready(task, info, timeout=240):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if not alive(info["pgid"]):
+            tail = open(info["log"], errors="replace").read()[-3000:]
+            sys.exit(f"Сервер упал при запуске. Хвост лога:\n{tail}")
+        ports = listening(info["pgid"])
+        if ports:
+            info["ports"] = ports
+            json.dump(info, open(info_path(task), "w"))
+            print("Сервер готов: " + describe(info, ports))
+            return
+        time.sleep(1.5)
+    print(f"Сервер запущен, но за {timeout} с не открыл порт — смотри лог: {info['log']}")
+
+
+def start(task, cmd, force=False):
+    s = settings()
+    info = read_info(task)
+    if info and alive(info["pgid"]) and not force:
+        touch(task)
+        ports = listening(info["pgid"])
+        if cmd and cmd != info["cmd"]:
+            print(f"У задачи уже работает сервер: {describe(info, ports)}\n"
+                  f"Пользуйся им. Нужна другая команда — `pult-server restart -- {cmd}` (сервер общий для всех чатов задачи).")
+        elif ports:
+            print("Сервер задачи уже запущен: " + describe(info, ports))
+        else:
+            print("Сервер задачи запускается, жду порт…")
+            wait_ready(task, info)
+        return
+    if not cmd:
+        sys.exit("Укажи команду: pult-server start -- pnpm dev")
+    if force:
+        stop_group(task)
+    stray = stray_listeners(worktree())
+    if stray:
+        lines = "\n".join(f"  pid {pid}: " + ", ".join(f"http://localhost:{p}" for p in ps) + f"  ·  папка {d or '?'}" for pid, ps, d in stray)
+        sys.exit("Новый сервер не запускаю: в задаче уже слушает порт процесс, поднятый не через pult-server:\n"
+                 f"{lines}\nЕсли это dev-сервер задачи — пользуйся им. Если он лишний или завис — останови его "
+                 f"(`kill <pid>`) и повтори `pult-server start -- {cmd}`.")
+    # лимит серверов на ноутбуке: гасим тот, к которому дольше всего не обращались
+    others = [(n, i) for n, i in all_running() if n != str(task)]
+    while len(others) >= max(1, int(s["max"])):
+        others.sort(key=lambda x: os.path.getmtime(info_path(x[0])))
+        victim = others.pop(0)[0]
+        stop_group(victim, f"Остановил сервер задачи #{victim}: одновременно держим не больше {s['max']} (настройка «Нагрузка» в Пульте)")
+    wt = worktree()
+    os.makedirs(task_dir(task), exist_ok=True)
+    log = log_path(task)
+    lf = open(log, "a")
+    lf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} · {cmd} · {wt}\n")
+    lf.flush()
+    env = dict(os.environ)
+    p = subprocess.Popen(cmd, shell=True, cwd=wt, env=env, stdout=lf, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    info = {"pgid": p.pid, "cmd": cmd, "cwd": wt, "log": log, "started": time.time(), "port": env.get("PORT")}
+    json.dump(info, open(info_path(task), "w"))
+    print(f"Запускаю `{cmd}` в {wt} (PORT={env.get('PORT', '—')})…")
+    wait_ready(task, info)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    task = os.environ.get("PULT_TASK")
+    if not task:
+        sys.exit("Нет PULT_TASK — pult-server работает из чатов и агентов Пульта")
+    verb, rest = args[0], args[1:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    cmd = " ".join(rest).strip()
+    if verb == "start":
+        with lock(task):
+            start(task, cmd)
+    elif verb == "restart":
+        with lock(task):
+            info = read_info(task)
+            start(task, cmd or (info or {}).get("cmd", ""), force=True)
+    elif verb == "status":
+        info = read_info(task)
+        if info and alive(info["pgid"]):
+            touch(task)
+            print("Работает: " + describe(info, listening(info["pgid"])))
+        else:
+            print("Сервер задачи не запущен")
+            for pid, ps, d in stray_listeners(worktree()):
+                print(f"  но в задаче слушает процесс не из pult-server — pid {pid}: "
+                      + ", ".join(f"http://localhost:{p}" for p in ps) + f"  ·  папка {d or '?'}")
+        for n, i in all_running():
+            if n != str(task):
+                print(f"  ещё работает сервер задачи #{n}: {describe(i, i.get('ports', []))}")
+    elif verb == "log":
+        n = int(rest[1]) if len(rest) > 1 and rest[0] == "-n" else 80
+        try:
+            print("".join(open(log_path(task), errors="replace").readlines()[-n:]))
+        except FileNotFoundError:
+            print("Лога нет — сервер ещё не запускали")
+    elif verb == "stop":
+        with lock(task):
+            stop_group(task, "Сервер задачи остановлен")
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

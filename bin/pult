@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Вход в Пульт для скриптов и агентов: задачи, проекты, настройки.
+
+  pult task create --project my-app --template review-pr --title "PR #1241" [--body "..."] [--source slack] [--wait-id]
+  pult task create --project my-app --backlog [--lane "Оплата"] --title "..." [--body "..."]   — карточка бэклога: без worktree и агентов
+
+Кладёт JSON во входящие Пульта (~/Library/Application Support/Pult/inbox); Пульт подхватывает за ~5 сек.
+--wait-id ждёт и печатает id созданной задачи.
+  pult task status <id> | answer <id> "текст" | accept <id> | stop <id> | resume <id>
+  pult task launch <id> [--template chat]   — запустить карточку бэклога (worktree + флоу)
+
+  pult scan                                  — что есть на Маке: git-проекты (с активностью Claude/Codex), волты Обсидиана, программы (JSON)
+  pult project list
+  pult project add <папка> [--name …] [--group …] [--linear PRO,ENG] [--template …]
+  pult project set <имя|папка> [--name …] [--group …] [--linear …] [--template …] [--max-agents N]
+  pult project remove <имя|папка>            — только проект без задач
+  pult config show | get <ключ> | set <ключ> <значение> | unset <ключ>
+     ключи: vault, vaultFolder, adapters, worktreeSetup, envDonors, requestsDir, onboarded
+"""
+import argparse, glob, json, os, subprocess, sys, time, uuid
+SUPPORT = os.environ.get("PULT_SUPPORT") or os.path.expanduser("~/Library/Application Support/Pult")
+INBOX = os.path.join(SUPPORT, "inbox")
+
+def create(a):
+    os.makedirs(INBOX, exist_ok=True)
+    reply = os.path.join(INBOX, f".reply-{uuid.uuid4().hex}") if a.wait_id else None
+    job = {"project": a.project, "template": a.template, "title": a.title,
+           "body": a.body or "", "source": a.source}
+    if a.backlog: job["backlog"] = True; job["lane"] = a.lane or ""
+    if reply: job["reply_to"] = reply
+    tmp = os.path.join(INBOX, f".{uuid.uuid4().hex}.tmp")
+    with open(tmp, "w") as f: json.dump(job, f, ensure_ascii=False)
+    # бэклог — расширение .backlog: старая версия Пульта читает только .json и не заведёт из него задачу с worktree
+    os.rename(tmp, tmp[:-4].replace("/.", "/") + (".backlog" if a.backlog else ".json"))
+    if reply:
+        for _ in range(60):
+            if os.path.exists(reply):
+                print(open(reply).read().strip()); os.remove(reply); return
+            time.sleep(1)
+        sys.exit("Пульт не подхватил задачу за 60 сек — он запущен?")
+
+def action(a, name, text=None):
+    os.makedirs(INBOX, exist_ok=True)
+    job = {"action": name, "task": a.id}
+    if getattr(a, "template", None): job["template"] = a.template
+    if text is not None: job["text"] = text
+    tmp = os.path.join(INBOX, f".{uuid.uuid4().hex}.tmp")
+    with open(tmp, "w") as f: json.dump(job, f, ensure_ascii=False)
+    os.rename(tmp, tmp[:-4].replace("/.", "/") + ".json")
+    print("ok")
+
+def status(a):
+    st = json.load(open(os.path.join(SUPPORT, "state.json")))
+    for t in st.get("tasks", []):
+        if t["id"] == a.id:
+            print(json.dumps({k: t.get(k) for k in ("id", "title", "status", "waitReason", "waitText", "summary", "branch")}, ensure_ascii=False, indent=2)); return
+    sys.exit("нет такой задачи")
+
+SETTINGS = os.path.join(SUPPORT, "settings.json")
+KEYS = ["vault", "vaultFolder", "adapters", "worktreeSetup", "envDonors", "requestsDir", "onboarded"]
+HOME = os.path.expanduser("~")
+
+def send(job, wait=True):
+    """Команда во входящие Пульта; ждёт ответ (Пульт разбирает входящие раз в ~5 с)."""
+    os.makedirs(INBOX, exist_ok=True)
+    reply = os.path.join(INBOX, f".reply-{uuid.uuid4().hex}") if wait else None
+    if reply: job["reply_to"] = reply
+    tmp = os.path.join(INBOX, f".{uuid.uuid4().hex}.tmp")
+    with open(tmp, "w") as f: json.dump(job, f, ensure_ascii=False)
+    os.rename(tmp, tmp[:-4].replace("/.", "/") + ".json")
+    if not reply: return
+    for _ in range(30):
+        if os.path.exists(reply):
+            out = open(reply).read().strip(); os.remove(reply); print(out)
+            sys.exit(1 if out.startswith("ошибка") else 0)
+        time.sleep(1)
+    sys.exit("Пульт не ответил за 30 сек — он запущен?")
+
+def load_settings():
+    try: return json.load(open(SETTINGS))
+    except Exception: return {}
+
+def config(a):
+    st = load_settings()
+    if a.cmd == "show": print(json.dumps(st, ensure_ascii=False, indent=2)); return
+    if a.key not in KEYS: sys.exit(f"неизвестный ключ {a.key}; есть: {', '.join(KEYS)}")
+    if a.cmd == "get": print(st.get(a.key, "")); return
+    if a.cmd == "unset": st.pop(a.key, None)
+    else:
+        v = a.value
+        if a.key == "onboarded": v = v.lower() in ("1", "true", "yes", "да")
+        elif a.key != "vaultFolder":
+            v = os.path.expanduser(v)
+            if not os.path.exists(v): sys.exit(f"нет такого пути: {v}")
+        st[a.key] = v
+    tmp = SETTINGS + ".tmp"
+    with open(tmp, "w") as f: json.dump(st, f, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp, SETTINGS)
+    print("ok")
+
+def project(a):
+    if a.cmd == "list":
+        try: st = json.load(open(os.path.join(SUPPORT, "state.json")))
+        except Exception: st = {}
+        for p in st.get("projects", []):
+            print(json.dumps({k: p.get(k) for k in ("name", "path", "group", "linearTeam", "defaultTemplate")}, ensure_ascii=False))
+        return
+    job = {"action": "project-" + a.cmd, "project": os.path.abspath(os.path.expanduser(a.target)) if a.cmd == "add" else a.target}
+    for k in ("name", "group", "linear", "template"):
+        v = getattr(a, k, None)
+        if v is not None: job[k] = v
+    if getattr(a, "max_agents", None): job["max_agents"] = a.max_agents
+    send(job)
+
+def git(path, *args):
+    try: return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception: return ""
+
+def scan(a):
+    """Кандидаты в проекты: git-репозитории в обычных папках и там, где работали Claude Code / Codex."""
+    repos = {}
+    def consider(path, why):
+        path = os.path.realpath(path)
+        if "/.pult-worktrees/" in path or "/node_modules/" in path: return
+        g = os.path.join(path, ".git")
+        if not os.path.isdir(g): return   # .git-файл — это worktree, не основной репозиторий
+        ino = os.stat(path).st_ino   # ~/Projects и ~/projects — одна папка (регистр в macOS не важен)
+        r = repos.setdefault(ino, {"path": path, "name": os.path.basename(path), "found": []})
+        if why not in r["found"]: r["found"].append(why)
+    roots = ["projects", "Projects", "code", "Code", "dev", "Developer", "src", "work", "repos", "GitHub", "Documents/GitHub", "Sites"]
+    seen_roots = set()
+    for root in [os.path.join(HOME, r) for r in roots]:
+        if not os.path.isdir(root) or os.stat(root).st_ino in seen_roots: continue
+        seen_roots.add(os.stat(root).st_ino)
+        for dirpath, dirnames, _ in os.walk(root):
+            depth = dirpath[len(root):].count(os.sep)
+            if ".git" in dirnames: consider(dirpath, "папка"); dirnames[:] = []; continue
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("node_modules", "Library")] if depth < 3 else []
+    # Claude Code: ~/.claude/projects/<путь, где / и . заменены на ->
+    claude = {}
+    def decode(name):
+        parts = name.lstrip("-").split("-")
+        def walk(base, i):
+            if i == len(parts): return base
+            for j in range(len(parts), i, -1):
+                for sep in ("-", ".", "_", " "):
+                    cand = os.path.join(base, sep.join(parts[i:j]))
+                    if os.path.isdir(cand):
+                        r = walk(cand, j)
+                        if r: return r
+                    if j == i + 1: break
+            dot = os.path.join(base, "." + parts[i + 1]) if i + 1 < len(parts) and parts[i] == "" else None
+            return walk(dot, i + 2) if dot and os.path.isdir(dot) else None
+        return walk("/", 0)
+    for d in glob.glob(os.path.join(HOME, ".claude/projects/*")):
+        files = glob.glob(os.path.join(d, "*.jsonl"))
+        if not files: continue
+        path = decode(os.path.basename(d))
+        if not path: continue
+        top = git(path, "rev-parse", "--show-toplevel") or path
+        if not os.path.isdir(top): continue
+        c = claude.setdefault(os.stat(top).st_ino, {"sessions": 0, "last": 0})
+        c["sessions"] += len(files); c["last"] = max(c["last"], max(os.path.getmtime(f) for f in files))
+        consider(top, "Claude Code")
+    # Codex: первая строка сессии хранит cwd
+    codex = {}
+    sess = sorted(glob.glob(os.path.join(HOME, ".codex/sessions/**/*.jsonl"), recursive=True), key=os.path.getmtime, reverse=True)[:400]
+    for f in sess:
+        try: first = json.loads(open(f).readline())
+        except Exception: continue
+        cwd = (first.get("payload") or first).get("cwd")
+        if not cwd or not os.path.isdir(cwd): continue
+        top = os.path.realpath(git(cwd, "rev-parse", "--show-toplevel") or cwd)
+        c = codex.setdefault(os.stat(top).st_ino, {"sessions": 0, "last": 0})
+        c["sessions"] += 1; c["last"] = max(c["last"], os.path.getmtime(f))
+        consider(top, "Codex")
+    def ino(p):
+        try: return os.stat(p).st_ino
+        except Exception: return None
+    try: known = {ino(p["path"]) for p in json.load(open(os.path.join(SUPPORT, "state.json"))).get("projects", [])}
+    except Exception: known = set()
+    out = []
+    for key, r in repos.items():
+        path = r["path"]
+        if path == HOME: continue
+        r["in_pult"] = key in known
+        r["last_commit"] = git(path, "log", "-1", "--format=%cs")
+        r["remote"] = git(path, "remote", "get-url", "origin")
+        if key in claude: r["claude"] = {"sessions": claude[key]["sessions"], "last": time.strftime("%Y-%m-%d", time.localtime(claude[key]["last"]))}
+        if key in codex: r["codex"] = {"sessions": codex[key]["sessions"], "last": time.strftime("%Y-%m-%d", time.localtime(codex[key]["last"]))}
+        r["_rank"] = max(claude.get(key, {}).get("last", 0), codex.get(key, {}).get("last", 0))
+        out.append(r)
+    out.sort(key=lambda r: (r["_rank"], r["last_commit"]), reverse=True)
+    for r in out: r.pop("_rank")
+    vaults = []
+    try:
+        for v in json.load(open(os.path.join(HOME, "Library/Application Support/obsidian/obsidian.json"))).get("vaults", {}).values():
+            if os.path.isdir(v.get("path", "")): vaults.append({"path": v["path"], "open": bool(v.get("open"))})
+    except Exception: pass
+    tools = {t: bool(subprocess.run(["/bin/zsh", "-lc", f"command -v {t}"], capture_output=True).returncode == 0)
+             for t in ("claude", "codex", "agy", "gh", "node", "npm", "git")}
+    print(json.dumps({"projects": out, "obsidian_vaults": vaults, "tools": tools,
+                      "linear_api_key": bool(os.environ.get("LINEAR_API_KEY")), "settings": load_settings()}, ensure_ascii=False, indent=2))
+
+p = argparse.ArgumentParser(prog="pult")
+sub = p.add_subparsers(dest="obj", required=True)
+t = sub.add_parser("task").add_subparsers(dest="cmd", required=True)
+c = t.add_parser("create")
+c.add_argument("--project", required=True); c.add_argument("--template", default="feature")
+c.add_argument("--title", required=True); c.add_argument("--body"); c.add_argument("--source", default="cli")
+c.add_argument("--wait-id", action="store_true")
+c.add_argument("--backlog", action="store_true"); c.add_argument("--lane")
+s = t.add_parser("status"); s.add_argument("id", type=int)
+an = t.add_parser("answer"); an.add_argument("id", type=int); an.add_argument("text")
+for n in ("accept", "stop", "resume"):
+    x = t.add_parser(n); x.add_argument("id", type=int)
+la = t.add_parser("launch"); la.add_argument("id", type=int); la.add_argument("--template")
+pr = sub.add_parser("project").add_subparsers(dest="cmd", required=True)
+pr.add_parser("list")
+for n in ("add", "set"):
+    x = pr.add_parser(n); x.add_argument("target")
+    x.add_argument("--name"); x.add_argument("--group"); x.add_argument("--linear"); x.add_argument("--template")
+    if n == "set": x.add_argument("--max-agents", type=int)
+pr.add_parser("remove").add_argument("target")
+cf = sub.add_parser("config").add_subparsers(dest="cmd", required=True)
+cf.add_parser("show")
+cf.add_parser("get").add_argument("key")
+x = cf.add_parser("set"); x.add_argument("key"); x.add_argument("value")
+cf.add_parser("unset").add_argument("key")
+sub.add_parser("scan")
+a = p.parse_args()
+if a.obj == "project": project(a)
+elif a.obj == "config": config(a)
+elif a.obj == "scan": scan(a)
+elif a.cmd == "create": create(a)
+elif a.cmd == "status": status(a)
+elif a.cmd == "answer": action(a, "answer", a.text)
+else: action(a, a.cmd)
