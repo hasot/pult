@@ -15,6 +15,8 @@ struct PRInfo: Codable, Hashable {
     var failedChecks: [String]
     /// Ветка PR на GitHub — по ней проверяем, что PR действительно из ветки задачи.
     var head: String? = nil
+    /// Когда смёржен (из gh) — для ретро: PR засчитывается в период мёржа, а не в каждый, где была активность.
+    var mergedAt: Date? = nil
 
     /// owner/repo из ссылки на PR.
     var repo: String {
@@ -419,7 +421,7 @@ final class TaskSignals: ObservableObject {
 
     nonisolated static func fetchPR(ref: String, cwd: String, repo: String? = nil) -> PRInfo? {
         let r = shell(["gh", "pr", "view", ref] + (repo.map { ["-R", $0] } ?? [])
-                      + ["--json", "number,state,isDraft,url,title,reviewDecision,statusCheckRollup,headRefName"], cwd: cwd)
+                      + ["--json", "number,state,isDraft,url,title,reviewDecision,statusCheckRollup,headRefName,mergedAt"], cwd: cwd)
         guard r.code == 0, let d = r.out.data(using: .utf8),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let n = j["number"] as? Int else { return nil }
         var pass = 0, fail = 0, pending = 0
@@ -435,7 +437,8 @@ final class TaskSignals: ObservableObject {
         return PRInfo(number: n, state: j["state"] as? String ?? "OPEN", isDraft: j["isDraft"] as? Bool ?? false,
                       url: j["url"] as? String ?? "", title: j["title"] as? String ?? "",
                       review: j["reviewDecision"] as? String ?? "", checksPass: pass, checksFail: fail, checksPending: pending, failedChecks: failed,
-                      head: j["headRefName"] as? String)
+                      head: j["headRefName"] as? String,
+                      mergedAt: (j["mergedAt"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) })
     }
 }
 

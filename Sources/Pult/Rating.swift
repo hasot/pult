@@ -28,7 +28,11 @@ struct RatingFilter: Equatable {
     /// Учитывать оценки из «трёх мнений» (участники оценивают друг друга) вместе с оценками судьи.
     var withThree = true
 
-    var since: Date? { days == 0 ? nil : Date().addingTimeInterval(-Double(days) * 86400) }
+    /// Точные границы (ретро за выбранные даты) — главнее `days`.
+    var from: Date? = nil
+    var until: Date? = nil
+
+    var since: Date? { from ?? (days == 0 ? nil : Date().addingTimeInterval(-Double(days) * 86400)) }
 }
 
 /// Одна оценка шага с задачей — после фильтра.
@@ -159,6 +163,7 @@ extension AppStore {
         for t in tasks where f.project == nil || t.projectId == f.project {
             for s in t.scores ?? [] {
                 if let since, s.ts < since { continue }
+                if let until = f.until, s.ts >= until { continue }
                 if !f.kind.isEmpty && s.kind != f.kind { continue }
                 if !f.withThree && s.role == "council-answer" { continue }
                 let crit = f.criteria.isEmpty ? Set(0..<5) : f.criteria
@@ -303,7 +308,8 @@ extension AppStore {
 
     func outcomeRows(_ f: RatingFilter) -> [OutcomeRow] {
         var m: [String: OutcomeRow] = [:]
-        for t in tasks where (f.project == nil || t.projectId == f.project) && (f.since.map { t.updatedAt >= $0 } ?? true) {
+        for t in tasks where (f.project == nil || t.projectId == f.project) && (f.since.map { t.updatedAt >= $0 } ?? true)
+            && (f.until.map { t.createdAt < $0 } ?? true) {
             guard let o = t.outcome else { continue }
             for r in o.reviews {
                 let k = f.byModel ? r.engine + "|" + r.model : r.engine

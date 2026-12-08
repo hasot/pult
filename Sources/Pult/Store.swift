@@ -424,11 +424,14 @@ final class AppStore: ObservableObject {
         }
         loadSchedules()
         judgeTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            // тестовые прогоны (--…-test на копии данных) не должны сами звать судью и запускать расписания
+            guard !AppStore.isTestRun else { return }
             Task { @MainActor in self?.judgeIdleChats(); self?.checkSchedules() }
         }
         schedule()
     }
     private var judgeTimer: Timer?
+    nonisolated static let isTestRun = CommandLine.arguments.contains { $0.hasSuffix("-test") || $0 == "--render-scores" }
 
     // MARK: - Самообновление: бинарник пересобрали — перезапуститься, как только никто не работает
 
@@ -1540,8 +1543,15 @@ final class AppStore: ObservableObject {
             if let action = o["action"] as? String, action.hasPrefix("schedule-") || action == "retro-run" {
                 let r: String
                 if action == "retro-run" {
-                    r = retroRunning ? "ERR: ретро уже собирается" : "OK: собираю ретро за 7 дней — появится на экране «Ретро» и в Обсидиане"
-                    if !retroRunning { Task { @MainActor in await self.runRetro() } }
+                    let d = DateFormatter()
+                    d.dateFormat = "yyyy-MM-dd"
+                    let from = (o["from"] as? String).flatMap(d.date(from:))
+                    // --to 2026-12-08 — включая этот день
+                    let to = (o["to"] as? String).flatMap(d.date(from:)).map { $0.addingTimeInterval(86400) }
+                    let start = from ?? defaultRetroStart(to: to ?? Date())
+                    r = retroRunning ? "ERR: ретро уже собирается"
+                        : "OK: собираю ретро за \(Self.periodText(start, min(to ?? Date(), Date()))) — появится на экране «Ретро недели» и в Обсидиане"
+                    if !retroRunning { Task { @MainActor in await self.runRetro(from: from, to: to) } }
                 } else {
                     r = scheduleCommand(action, o)
                 }

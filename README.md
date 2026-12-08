@@ -57,9 +57,11 @@ To update, replace Pult.app with the one from a newer DMG. Your data stays in `~
 - **Case file.** Every task keeps a feed, decisions and a summary. Optionally it is mirrored to an Obsidian vault.
 - **Schedules.** Run a flow or a chat in a project on a schedule (weekdays at 09:00, every 6 hours…), with run history,
   pause and "run now". Missed runs catch up once when Pult starts. The Schedule screen also shows what is running now.
-- **Weekly retro.** Every Friday Pult counts the week without a model (tasks, merged PRs, errors, how often you had to
-  step in, usage, model scores, review outcomes), then a model writes what went well, what went badly, how each model
-  did and what to change next week. It shows up in Pult and in Obsidian.
+- **Retro.** Every Friday (or on demand, for any dates) Pult counts the period since the previous retro without a model:
+  tasks, merged PRs, errors, how often you had to step in, usage, model scores, review outcomes, and how all of that
+  changed since the previous retro. A model then checks each "what to change" item from the previous retro (done or
+  not, with evidence), and writes what went well, what went badly, how each model did and what to change next.
+  It shows up in Pult and in Obsidian.
 - **Overview screens.** Process tree per agent with CPU/RAM, plugins and skills map, launchd services,
   Linear board (read-only), usage per model.
 - **AI-driven setup.** On first launch Pult checks what is installed and installs the ACP adapters. Then
@@ -107,7 +109,7 @@ pult config set vault ~/Documents/Notes          # settings: vault, vaultFolder,
 pult task create --project my-app --template chat --title "…" --body "…"
 pult task status <id> | answer <id> "text" | stop <id> | resume <id>
 pult schedule list | add --title "…" --project my-app --days weekdays --time 09:00 --body "…" | run <id>
-pult retro                                       # build the weekly retro now
+pult retro [--from 2026-11-01] [--to 2026-12-08]  # retro now; default: since the previous retro
 ```
 
 Data lives in `~/Library/Application Support/Pult` (`PULT_SUPPORT` overrides it, which is useful for a test instance).

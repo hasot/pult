@@ -75,11 +75,19 @@ struct PultApp: App {
             Task { @MainActor in
                 let st = AppStore()
                 st.schedules = []   // в тесте — без расписаний
-                let to = Date(), from = to.addingTimeInterval(-7 * 86400)
+                let env = ProcessInfo.processInfo.environment
+                let d = DateFormatter(); d.dateFormat = "yyyy-MM-dd"
+                let pFrom = env["PULT_FROM"].flatMap(d.date(from:)), pTo = env["PULT_TO"].flatMap(d.date(from:))
+                let to = pTo ?? Date(), from = pFrom ?? st.defaultRetroStart(to: to)
                 let rt = st.retroTasks(from: from, to: to)
-                print("tasks:", rt.count)
-                if ProcessInfo.processInfo.environment["PULT_STATS_ONLY"] != nil { print(st.retroStats(rt, from: from, to: to)); exit(0) }
-                let r = await st.runRetro()
+                print("period:", AppStore.periodText(from, to), "tasks:", rt.count, "previous:", st.previousRetro(before: to)?.file ?? "-")
+                if env["PULT_STATS_ONLY"] != nil {
+                    if let p = st.previousRetro(before: to) {
+                        print(st.retroComparison(prev: st.retroMetrics(from: p.from ?? p.end.addingTimeInterval(-7 * 86400), to: p.end), cur: st.retroMetrics(from: from, to: to)))
+                    }
+                    print(st.retroStats(rt, from: from, to: to).prefix(900)); exit(0)
+                }
+                let r = await st.runRetro(from: pFrom, to: pTo)
                 print(r.ok, r.text, AppStore.retroDir.path)
                 exit(0)
             }
