@@ -163,8 +163,14 @@ enum CaseFile {
     private static func scoreProps(_ t: TaskItem) -> String {
         let all = t.scores ?? []
         guard !all.isEmpty else { return "" }
-        return Dictionary(grouping: all, by: \.engine).sorted { $0.key < $1.key }
-            .map { "\nscore_\($0.key): " + String(format: "%.1f", $0.value.map(\.value).reduce(0, +) / Double($0.value.count)) }.joined()
+        let groups: [String: [StepScore]] = Dictionary(grouping: all, by: \.engine)
+        var out = ""
+        for key in groups.keys.sorted() {
+            let v: [StepScore] = groups[key] ?? []
+            let sum: Double = v.map(\.value).reduce(0, +)
+            out += "\nscore_\(key): " + String(format: "%.1f", sum / Double(v.count))
+        }
+        return out
     }
 
     /// Раздел «Оценки»: шаг, модель, оценка судьи (или моя), почему.

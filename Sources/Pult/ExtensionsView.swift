@@ -202,16 +202,14 @@ struct ExtensionsView: View {
 
     @ViewBuilder private func componentsTab(_ kind: String) -> some View {
         let all = ext.allComponents.filter { $0.kind == kind }
-        let sources = ["все"] + Array(Set(all.map(\.source))).sorted { a, b in
-            a == "мои" ? true : (b == "мои" ? false : a < b)
-        }
+        let sources: [String] = ["все"] + Self.sortedSources(all.map(\.source))
+        let shown = Self.sortedComponents(all.filter { (source == "все" || $0.source == source) && match($0.name, $0.description) })
         HStack {
             Picker("Откуда", selection: $source) { ForEach(sources, id: \.self) { Text($0).tag($0) } }.frame(width: 320)
             Spacer()
             Text("\(all.count) всего · от выключенных плагинов не считаются").font(.system(size: 11)).foregroundStyle(Palette.faint)
         }
-        ForEach(all.filter { (source == "все" || $0.source == source) && match($0.name, $0.description) }
-                    .sorted { ($0.source == "мои" ? 0 : 1, $0.name) < ($1.source == "мои" ? 0 : 1, $1.name) }) { c in
+        ForEach(shown) { c in
             componentRow(c, showSource: true)
         }
     }
@@ -293,6 +291,25 @@ struct ExtensionsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10).background(Palette.panel, in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+extension ExtensionsView {
+    /// Источники компонентов: «мои» первыми, остальные по алфавиту.
+    static func sortedSources(_ list: [String]) -> [String] {
+        Array(Set(list)).sorted { (a: String, b: String) -> Bool in
+            if a == "мои" { return true }
+            if b == "мои" { return false }
+            return a < b
+        }
+    }
+
+    /// Компоненты: свои первыми, дальше по имени.
+    static func sortedComponents(_ list: [ExtComponent]) -> [ExtComponent] {
+        list.sorted { (x: ExtComponent, y: ExtComponent) -> Bool in
+            let a = x.source == "мои" ? 0 : 1, b = y.source == "мои" ? 0 : 1
+            return a != b ? a < b : x.name < y.name
         }
     }
 }
