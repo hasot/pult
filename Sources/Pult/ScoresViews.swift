@@ -74,6 +74,10 @@ struct TaskScoresPanel: View {
                 Text(zip(StepScore.criteria, s.criteriaValues).map { "\($0) \($1)" }.joined(separator: " · "))
                     .font(.system(size: 10.5)).foregroundStyle(Palette.muted)
                 Text(s.why).font(.system(size: 11.5)).foregroundStyle(Palette.text).textSelection(.enabled)
+                ForEach(s.checked ?? [], id: \.self) { c in
+                    Label(c, systemImage: c.contains("неверно") ? "xmark.circle" : (c.contains("не могу") ? "questionmark.circle" : "checkmark.circle"))
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted).textSelection(.enabled)
+                }
                 Text("Судья: \(s.judge)").font(.system(size: 10.5)).foregroundStyle(Palette.faint)
             } else if !s.why.isEmpty {
                 Text(s.why).font(.system(size: 11)).foregroundStyle(Palette.muted).lineLimit(2)
@@ -96,6 +100,8 @@ func scoreColor(_ v: Double) -> Color { v >= 4 ? Palette.done : (v >= 3 ? Palett
 /// «Рейтинг моделей» на главной: какая модель лучше справляется — по типу шага, за период.
 struct RatingSection: View {
     @EnvironmentObject var store: AppStore
+    /// Открыть экран «Рейтинг моделей».
+    var open: (() -> Void)? = nil
     @AppStorage(AppStore.autoJudgeKey) private var autoJudge = true
     @State private var days = 30
 
@@ -107,6 +113,7 @@ struct RatingSection: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 SectionTitle(text: "Рейтинг моделей")
+                if let open { Button("Графики и настройки →", action: open).buttonStyle(.link).font(.system(size: 11)) }
                 Picker("", selection: $days) {
                     Text("7 дней").tag(7); Text("30 дней").tag(30); Text("всё время").tag(0)
                 }.pickerStyle(.segmented).fixedSize().controlSize(.small)

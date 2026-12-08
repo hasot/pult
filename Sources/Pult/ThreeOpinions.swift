@@ -219,6 +219,7 @@ extension AppStore {
     private func setJudgedScores(_ id: Int, _ items: [(FeedEvent, [(by: Engine, c: [Int], why: String)])]) {
         guard let i = taskIndex(id) else { return }
         let have = Set((tasks[i].scores ?? []).map(\.eventId))
+        let run = UUID().uuidString   // один прогон — ответы сравниваются попарно в рейтинге
         let new: [StepScore] = items.compactMap { e, marks in
             guard !marks.isEmpty, !have.contains(e.id) else { return nil }
             let c = (0..<5).map { j in Int((Double(marks.map { $0.c[j] }.reduce(0, +)) / Double(marks.count)).rounded()) }
@@ -226,7 +227,7 @@ extension AppStore {
                              label: chatTitle(tasks[i], e.thread ?? "") + " · три мнения",
                              judge: "вслепую: " + marks.map(\.by.title).joined(separator: ", "),
                              accuracy: c[0], evidence: c[1], completeness: c[2], applicability: c[3], calibration: c[4],
-                             why: marks.map { "\($0.by.title): \($0.why)" }.joined(separator: " "))
+                             why: marks.map { "\($0.by.title): \($0.why)" }.joined(separator: " "), group: run)
         }
         tasks[i].scores = (tasks[i].scores ?? []) + new
         save()

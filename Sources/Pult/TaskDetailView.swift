@@ -914,20 +914,58 @@ struct ActivityRow: View {
     }
 }
 
-/// Markdown ответа модели: заголовки, списки, цитаты, блоки кода; внутри строк — жирный, `код`, ссылки.
+/// Markdown ответа модели: заголовки, списки, цитаты, блоки кода, таблицы; внутри строк — жирный, `код`, ссылки.
 struct MarkdownText: View {
     let text: String
     var size: CGFloat = 14
 
-    private enum Block: Hashable { case para(String), heading(String, Int), bullet(String, String), quote(String), code(String) }
+    enum Align: Hashable { case leading, center, trailing }
+    private enum Block: Hashable { case para(String), heading(String, Int), bullet(String, String), quote(String), code(String),
+                                       table([String], [Align], [[String]]) }
+
+    /// Строка таблицы → ячейки: `| a | b |` и `a | b`; `\|` — палка внутри ячейки.
+    static func cells(_ line: String) -> [String] {
+        var l = line.trimmingCharacters(in: .whitespaces)
+        if l.hasPrefix("|") { l.removeFirst() }
+        if l.hasSuffix("|") && !l.hasSuffix("\\|") { l.removeLast() }
+        return l.replacingOccurrences(of: "\\|", with: "\u{1}").components(separatedBy: "|")
+            .map { $0.replacingOccurrences(of: "\u{1}", with: "|").trimmingCharacters(in: .whitespaces) }
+    }
+
+    static func isTableSeparator(_ line: String) -> Bool {
+        line.range(of: #"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$"#, options: .regularExpression) != nil
+    }
 
     private var blocks: [Block] {
         var out: [Block] = []
         var para: [String] = []
         var code: [String]? = nil
         func flush() { if !para.isEmpty { out.append(.para(para.joined(separator: "\n"))); para = [] } }
-        for raw in text.components(separatedBy: "\n") {
+        let lines = text.components(separatedBy: "\n")
+        var i = 0
+        while i < lines.count {
+            let raw = lines[i]
+            i += 1
             let line = raw.trimmingCharacters(in: .whitespaces)
+            // таблица: строка с палками, под ней |---|:---:|
+            if code == nil, line.contains("|"), i < lines.count, Self.isTableSeparator(lines[i].trimmingCharacters(in: .whitespaces)) {
+                flush()
+                let head = Self.cells(line)
+                let aligns: [Align] = Self.cells(lines[i]).map { c in
+                    c.hasPrefix(":") && c.hasSuffix(":") ? .center : (c.hasSuffix(":") ? .trailing : .leading)
+                }
+                i += 1
+                var rows: [[String]] = []
+                while i < lines.count {
+                    let l = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard !l.isEmpty, l.contains("|") else { break }
+                    rows.append(Self.cells(l)); i += 1
+                }
+                let n = max(head.count, rows.map(\.count).max() ?? 0)
+                func pad(_ r: [String]) -> [String] { Array((r + Array(repeating: "", count: n)).prefix(n)) }
+                out.append(.table(pad(head), (aligns + Array(repeating: .leading, count: n)).prefix(n).map { $0 }, rows.map(pad)))
+                continue
+            }
             if line.hasPrefix("```") {
                 if let c = code { out.append(.code(c.joined(separator: "\n"))); code = nil } else { flush(); code = [] }
                 continue
@@ -978,12 +1016,101 @@ struct MarkdownText: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(hex: 0x15171B), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.border))
+                case .table(let head, let aligns, let rows):
+                    MarkdownTable(head: head, aligns: aligns, rows: rows, size: size, inline: inline)
                 }
             }
         }
         .foregroundStyle(Color(hex: 0xD6DAE0))
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Таблица из Markdown: шапка, полосы через строку, числа — по правому краю и моноширинными цифрами.
+/// Ширина колонки — по самому длинному тексту, но не шире 340 pt: длинный текст переносится, широкая таблица прокручивается вбок.
+struct MarkdownTable: View {
+    let head: [String]
+    let aligns: [MarkdownText.Align]
+    let rows: [[String]]
+    let size: CGFloat
+    let inline: (String) -> Text
+
+    private static func plain(_ s: String) -> String {
+        s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "__", with: "")
+    }
+    /// Число, процент, «64/518/252», «124 (16,2%)» — такие колонки выравниваю вправо.
+    private static func numeric(_ s: String) -> Bool {
+        let p = plain(s).trimmingCharacters(in: .whitespaces)
+        return !p.isEmpty && p.range(of: #"^[-+−~≈]?[\d\s.,/%()*×x+−-]+[a-zA-Zа-яА-Я%]{0,3}\*?$"#, options: .regularExpression) != nil
+            && p.contains(where: \.isNumber)
+    }
+
+    /// Ширина текста ячейки тем же шрифтом (жирный — если в ячейке есть **), без переносов.
+    private static func measure(_ s: String, size: CGFloat, bold: Bool) -> CGFloat {
+        let base = NSFont.systemFont(ofSize: size, weight: bold || s.contains("**") ? .semibold : .regular)
+        let font = NSFont(descriptor: base.fontDescriptor.addingAttributes([.featureSettings: [[
+            NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+            NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector]]]), size: size) ?? base
+        return ceil(NSAttributedString(string: plain(s), attributes: [.font: font]).size().width)
+    }
+
+    private var columns: [(width: CGFloat, align: Alignment)] {
+        head.indices.map { c in
+            let longest = max(Self.measure(head[c], size: size - 1.5, bold: true),
+                              rows.map { Self.measure($0[c], size: size - 1, bold: false) }.max() ?? 0)
+            let body = rows.map { $0[c] }.filter { !$0.isEmpty }
+            let num = !body.isEmpty && body.filter(Self.numeric).count * 10 >= body.count * 8
+            let a: Alignment = switch aligns[c] {
+            case .center: .center
+            case .trailing: .trailing
+            case .leading: num ? .trailing : .leading
+            }
+            return (min(340, max(16, longest + 2)) + 20, a)
+        }
+    }
+
+    var body: some View {
+        // помещается — без прокрутки; шире ленты — прокрутка вбок
+        ViewThatFits(in: .horizontal) {
+            grid
+            ScrollView(.horizontal, showsIndicators: true) { grid }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var grid: some View {
+        let cols = columns
+        return Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(head.indices, id: \.self) { c in
+                        inline(head[c]).font(.system(size: size - 1.5, weight: .semibold)).foregroundStyle(Palette.muted)
+                            .multilineTextAlignment(cols[c].align == .trailing ? .trailing : (cols[c].align == .center ? .center : .leading))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .frame(width: cols[c].width, alignment: cols[c].align)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .background(Color(hex: 0x1E2127))
+                    }
+                }
+                Rectangle().fill(Palette.border).frame(height: 1).gridCellUnsizedAxes(.horizontal)
+                ForEach(rows.indices, id: \.self) { r in
+                    GridRow {
+                        ForEach(head.indices, id: \.self) { c in
+                            inline(rows[r][c]).font(.system(size: size - 1)).monospacedDigit()
+                                .multilineTextAlignment(cols[c].align == .trailing ? .trailing : (cols[c].align == .center ? .center : .leading))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .frame(width: cols[c].width, alignment: cols[c].align)
+                                .frame(maxHeight: .infinity, alignment: .top)
+                                .background(r % 2 == 1 ? Color.white.opacity(0.035) : Color.clear)
+                        }
+                    }
+                }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.border))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .padding(.bottom, 2)
     }
 }
 

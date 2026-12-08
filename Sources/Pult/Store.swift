@@ -80,6 +80,8 @@ final class AppStore: ObservableObject {
     /// Очередь слепого судьи (Judge.swift): задачи, ждущие оценки, и та, что оценивается сейчас.
     @Published var judgeQueue: [Int] = []
     @Published var judgingNow: Int?
+    /// Когда судья последний раз брался за неоконченный чат и сколько шагов там было (Judge.swift, judgeIdleChats).
+    var judgeTried: [Int: (at: Date, left: Int)] = [:]
 
     /// Название чата: "" — первый чат задачи («Чат 1»), иначе дополнительный.
     func chatTitle(_ t: TaskItem, _ th: String) -> String {
@@ -416,8 +418,12 @@ final class AppStore: ObservableObject {
                 self?.readInbox(); self?.relaunchIfUpdated()
             }
         }
+        judgeTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.judgeIdleChats() }
+        }
         schedule()
     }
+    private var judgeTimer: Timer?
 
     // MARK: - Самообновление: бинарник пересобрали — перезапуститься, как только никто не работает
 
@@ -434,7 +440,7 @@ final class AppStore: ObservableObject {
               let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return }
         // пока бинарник ещё пишется (swift build / build-app.sh) — подождать следующий тик
         guard Date().timeIntervalSince(now) > 10 else { return }
-        guard !tasks.contains(where: { !$0.isExternal && ($0.status == .running || $0.status == .queue) }) else { return }
+        guard !tasks.contains(where: { !$0.isExternal && ($0.status == .running || $0.status == .queue) }), judgingNow == nil else { return }
         save()
         for a in liveAgents { ProcessTree.killTree(root: a.pid) }
         func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }

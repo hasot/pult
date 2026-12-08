@@ -62,7 +62,7 @@ struct HomeView: View {
                     column("Открытые чаты", Array(open.prefix(8)), Palette.muted, empty: "«Новый чат» или «+» у проекта")
                 }
 
-                RatingSection()
+                RatingSection(open: { screen = .rating })
                 usage
             }.padding(24)
         }

@@ -3,8 +3,9 @@ import Foundation
 /// Слепой судья и рейтинг моделей. После задачи судья проверяет шаги моделей по рубрике скилла council
 /// (overgear-multimodel: точность, доказательность, полнота, применимость, калибровка — по 1–5) и ставит оценки.
 /// Авторы скрыты: судья видит только пронумерованные шаги. Судья всегда из другого семейства, чем автор шага
-/// (шаги Claude судит Codex, шаги Codex и Gemini — Claude). Судья только читает: Codex — песочница read-only,
-/// Claude — инструменты чтения и git только на чтение. Оценки — в задаче, в её заметке и в «Рейтинг моделей» в Обсидиане.
+/// (шаги Claude судит Codex, шаги Codex и Gemini — Claude; не смог — запасной судья третьего семейства). Судья только читает:
+/// Codex — песочница read-only, Claude — инструменты чтения и git только на чтение, Gemini — запрет в промпте.
+/// Оценки — в задаче (и итогом в ленте), в её заметке и в «Рейтинг моделей» в Обсидиане.
 extension AppStore {
     static let autoJudgeKey = "pult.autoJudge"
     /// Оценивать задачу самому, когда она закончена (выключается на главной).
@@ -100,6 +101,23 @@ extension AppStore {
 
     func stopJudgeQueue() { judgeQueue.removeAll() }
 
+    /// Чаты, которые не закрывают, — тоже оценить: модель молчит 20 минут, и в задаче есть новые шаги.
+    /// Только свежие задачи (3 дня): старые — кнопкой «Оценить старые задачи», это токены.
+    /// Не вышло — повторяю через 6 часов или когда появятся новые шаги.
+    func judgeIdleChats() {
+        guard Self.autoJudge else { return }
+        let now = Date()
+        for t in tasks where t.status != .running && t.status != .queue && !t.isExternal && !chatBusy(t.id)
+            && !judgeQueue.contains(t.id) && judgingNow != t.id {
+            guard let last = feed(t.id).last?.ts, now.timeIntervalSince(last) > 20 * 60, now.timeIntervalSince(last) < 3 * 86400 else { continue }
+            let left = unjudgedSteps(t.id).count
+            guard left > 0 else { continue }
+            if let tried = judgeTried[t.id], tried.left == left, now.timeIntervalSince(tried.at) < 6 * 3600 { continue }
+            judgeTried[t.id] = (now, left)
+            enqueueJudge(t.id)
+        }
+    }
+
     private func pumpJudge() {
         guard judgingNow == nil, !judgeQueue.isEmpty else { return }
         let id = judgeQueue.removeFirst()
@@ -127,6 +145,7 @@ extension AppStore {
     /// Оценить неоценённые шаги задачи. Идущую задачу не трогаю — оценю, когда закончится.
     func judgeTask(_ id: Int) async {
         guard let t = task(id), t.status != .running, !chatBusy(id) else { return }
+        if let o = outcome(id), o != t.outcome { setJudged(id) { $0.outcome = o } }
         let steps = unjudgedSteps(id)
         guard !steps.isEmpty else { return }
         let fm = FileManager.default
@@ -147,33 +166,91 @@ extension AppStore {
             where_ = "Кода задачи под рукой нет — проверяй по самим ответам и общеизвестным фактам."
         }
 
-        // шаги Claude судит Codex, остальные — Claude: судья никогда не судит своё семейство
-        let groups = Dictionary(grouping: steps) { $0.event.engine == Engine.claude.rawValue ? Engine.codex : Engine.claude }
+        // судья никогда не судит своё семейство; основной не смог (кончились кредиты, упал) — запасной из третьего
+        let groups = Dictionary(grouping: steps) { Engine(rawValue: $0.event.engine) ?? .claude }
         var errors: [String] = []
-        for (judge, list) in groups.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+        var added: [StepScore] = []
+        for (author, list) in groups.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             for start in stride(from: 0, to: list.count, by: Self.judgeBatch) {
                 let batch = Array(list[start..<min(start + Self.judgeBatch, list.count)])
                 let prompt = Self.judgePrompt(task: t, steps: batch, where_: where_)
-                let r = await Self.runJudgeQueued(judge, prompt: prompt, cwd: cwd)
-                guard let reply = r.text, let items = Self.parseVerdict(reply), !items.isEmpty else {
-                    errors.append("\(judge.title): \(r.error ?? "ответ без оценок")"); continue
+                var tried: [String] = []
+                for judge in Self.judges(for: author) {
+                    let r = judge == .gemini ? await runJudgeACP(judge, prompt: prompt, cwd: cwd)
+                                             : await Self.runJudgeQueued(judge, prompt: prompt, cwd: cwd)
+                    guard let reply = r.text, let items = Self.parseVerdict(reply), !items.isEmpty else {
+                        tried.append("\(judge.title): \(r.error ?? "ответ без оценок")"); continue
+                    }
+                    let new: [StepScore] = items.compactMap { it in
+                        guard it.step >= 1, it.step <= batch.count else { return nil }
+                        let s = batch[it.step - 1], e = s.event
+                        return StepScore(eventId: e.id, ts: e.ts, engine: e.engine, model: e.model, role: e.role, kind: s.kind, label: s.label,
+                                         judge: r.who, accuracy: it.c[0], evidence: it.c[1], completeness: it.c[2], applicability: it.c[3],
+                                         calibration: it.c[4], why: it.why, checked: it.checked.isEmpty ? nil : it.checked)
+                    }
+                    setJudged(id) { t in
+                        let have = Set((t.scores ?? []).map(\.eventId))
+                        t.scores = (t.scores ?? []) + new.filter { !have.contains($0.eventId) }
+                    }
+                    added += new
+                    tried = []
+                    break
                 }
-                let new: [StepScore] = items.compactMap { it in
-                    guard it.step >= 1, it.step <= batch.count else { return nil }
-                    let s = batch[it.step - 1], e = s.event
-                    return StepScore(eventId: e.id, ts: e.ts, engine: e.engine, model: e.model, role: e.role, kind: s.kind, label: s.label,
-                                     judge: r.who, accuracy: it.c[0], evidence: it.c[1], completeness: it.c[2], applicability: it.c[3],
-                                     calibration: it.c[4], why: it.why)
-                }
-                setJudged(id) { t in
-                    let have = Set((t.scores ?? []).map(\.eventId))
-                    t.scores = (t.scores ?? []) + new.filter { !have.contains($0.eventId) }
-                }
+                errors += tried
             }
         }
         setJudged(id) { $0.judgeError = errors.isEmpty ? nil : errors.joined(separator: "; ") }
+        if !added.isEmpty { append(id, FeedEvent(kind: .system, role: "judge", text: Self.judgeSummary(added))) }
         CaseFile.write(store: self, taskId: id)
         RatingNote.write(store: self)
+    }
+
+    /// Кто судит шаги автора — по порядку: основной, потом запасной. Своё семейство — никогда.
+    nonisolated static func judges(for author: Engine) -> [Engine] {
+        switch author {
+        case .claude: [.codex, .gemini]
+        case .codex: [.claude, .gemini]
+        case .gemini: [.claude, .codex]
+        }
+    }
+
+    /// Итог оценки — строкой в ленту задачи: средняя по модели и самый слабый шаг.
+    nonisolated static func judgeSummary(_ scores: [StepScore]) -> String {
+        func f(_ v: Double) -> String { String(format: "%.1f", v) }
+        let by = Dictionary(grouping: scores, by: \.engine).sorted { $0.key < $1.key }.map { k, v in
+            "\(Engine(rawValue: k)?.title ?? k) \(f(v.map(\.judgeValue).reduce(0, +) / Double(v.count))) (\(v.count) \(stepsWord(v.count)))"
+        }
+        var text = "**Оценка судьи:** " + by.joined(separator: " · ")
+        if let worst = scores.min(by: { $0.judgeValue < $1.judgeValue }), worst.judgeValue < 3.5 {
+            text += "\nСлабее всего: «\(worst.label)», \(Engine(rawValue: worst.engine)?.title ?? worst.engine) — \(f(worst.judgeValue)). \(worst.why)"
+        }
+        return text + "\nПодробно — «Оценки моделей» справа, сводка — экран «Рейтинг моделей»."
+    }
+
+    nonisolated static func stepsWord(_ n: Int) -> String {
+        let d = n % 10, h = n % 100
+        return d == 1 && h != 11 ? "шаг" : ((2...4).contains(d) && !(12...14).contains(h) ? "шага" : "шагов")
+    }
+
+    /// Запасной судья через ACP (Gemini: у Antigravity CLI нет режима «только чтение» — запрет в самом промпте).
+    func runJudgeACP(_ judge: Engine, prompt: String, cwd: String) async -> (text: String?, error: String?, who: String) {
+        let s = AgentSession(engine: judge, model: "", roleId: "judge", cwd: cwd)
+        defer { s.close() }
+        do {
+            try await s.open(cwd: cwd)
+            let reply = try await withThrowingTaskGroup(of: String?.self) { g in
+                g.addTask { @MainActor in try await s.prompt(prompt) }
+                g.addTask { try await Task.sleep(nanoseconds: 1200 * 1_000_000_000); s.close(); return nil }   // закрыть — prompt оборвётся
+                let first = try await g.next() ?? nil
+                g.cancelAll()
+                return first
+            }
+            guard let reply else { return (nil, "не уложился в 20 мин", "\(judge.rawValue):\(s.model)") }
+            let text = AppStore.cleanAgentText(reply)
+            return text.isEmpty ? (nil, "пустой ответ", "\(judge.rawValue):\(s.model)") : (text, nil, "\(judge.rawValue):\(s.model)")
+        } catch {
+            return (nil, error.localizedDescription, "\(judge.rawValue):\(s.model)")
+        }
     }
 
     // MARK: - Промпт и разбор ответа
@@ -218,16 +295,24 @@ extension AppStore {
         Ответ — только JSON-массив в блоке ```json, по объекту на каждый шаг, без текста после блока:
         ```json
         [{"step": 1, "accuracy": 4, "evidence": 3, "completeness": 4, "applicability": 5, "calibration": 4,
-          "why": "1–2 фразы по-русски: главное сильное и слабое, что проверил"}]
+          "checked": ["утверждение → верно / неверно / частично / не могу определить (файл:строка, команда)"],
+          "why": "1–2 фразы по-русски: главное сильное и слабое"}]
         ```
+        В `checked` — 1–3 утверждения шага, которые ты проверил сам, с итогом и источником.
         """
     }
 
-    struct VerdictItem { let step: Int; let c: [Int]; let why: String }
+    struct VerdictItem { let step: Int; let c: [Int]; let why: String; let checked: [String] }
 
     /// JSON-массив оценок из ответа судьи (блок ```json или просто массив).
     nonisolated static func parseVerdict(_ reply: String) -> [VerdictItem]? {
-        rubricItems(reply)?.compactMap { o, c, why in rubricNumber(o["step"]).map { VerdictItem(step: $0, c: c, why: why) } }
+        rubricItems(reply)?.compactMap { o, c, why in
+            rubricNumber(o["step"]).map { step in
+                let checked = (o["checked"] as? [Any] ?? []).compactMap { $0 as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                return VerdictItem(step: step, c: c, why: why, checked: Array(checked.prefix(5)))
+            }
+        }
     }
 
     /// Объекты с пятью критериями рубрики (1–5) из JSON-массива в ответе модели — для судьи и для «трёх мнений».
@@ -406,7 +491,8 @@ enum RatingNote {
 
         > Оценки ставит слепой судья Пульта, когда задача закончена: он не знает, какая модель автор, проверяет ключевые утверждения
         > по коду и ставит 1–5 по рубрике скилла council — точность, доказательность, полнота, применимость, калибровка.
-        > Шаги Claude судит Codex, шаги Codex и Gemini — Claude. Моя оценка (ставлю в панели задачи) главнее судьи.
+        > Шаги Claude судит Codex, шаги Codex и Gemini — Claude; основной не смог — запасной судья третьего семейства.
+        > Моя оценка (ставлю в панели задачи) главнее судьи. Графики, попарный рейтинг и сигналы без судьи — экран «Рейтинг моделей» в Пульте.
         > Заметка пересобирается Пультом — правки руками затрутся.
 
         ## Кто лучше — по типу шага

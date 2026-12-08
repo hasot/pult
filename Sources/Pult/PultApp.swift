@@ -24,8 +24,9 @@ struct PultApp: App {
                 let env = ProcessInfo.processInfo.environment
                 guard let id = env["PULT_TASK"].flatMap(Int.init), let t = st.task(id), let out = env["PULT_OUT"] else { print("PULT_TASK/PULT_OUT?"); exit(1) }
                 let v = VStack(alignment: .leading, spacing: 24) {
-                    RatingSection().frame(width: 1100)
+                    RatingContent(openTask: .constant(nil)).frame(width: 1200)
                     TaskScoresPanel(task: t).frame(width: 360)
+                    if let md = env["PULT_MD"].flatMap({ try? String(contentsOfFile: $0, encoding: .utf8) }) { MarkdownText(text: md).frame(width: env["PULT_MDW"].flatMap(Double.init).map { CGFloat($0) } ?? 900) }
                 }.padding(20).background(Palette.bg).environmentObject(st).environment(\.colorScheme, .dark)
                 let r = ImageRenderer(content: v)
                 r.scale = 2
@@ -154,7 +155,7 @@ enum BoardLayout {
 }
 
 enum Screen: Hashable {
-    case home, all, inbox, requests, map, history, extensions, project(UUID), group(String), processes, agents, templates, memory, services, settings
+    case home, all, inbox, requests, map, history, extensions, project(UUID), group(String), processes, agents, templates, memory, services, settings, rating
 }
 
 struct RootView: View {
@@ -201,6 +202,7 @@ struct RootView: View {
                     case .memory: MemoryView()
                     case .services: ServicesView()
                     case .settings: SettingsView()
+                    case .rating: RatingView(openTask: $openTask)
                     }
                 }
             }
@@ -297,6 +299,7 @@ struct Sidebar: View {
                     boards
                     item(.history, "История", "clock.arrow.circlepath")
                     item(.map, "Карта агентов", "point.3.filled.connected.trianglepath.dotted")
+                    item(.rating, "Рейтинг моделей", "chart.bar.xaxis")
                     SectionTitle(text: "Система").padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 4)
                     item(.agents, "Агенты", "person.2")
                     item(.extensions, "Плагины и навыки", "puzzlepiece.extension")
@@ -777,6 +780,7 @@ struct SidebarRail: View {
             Divider().overlay(Palette.border).padding(.vertical, 4)
             icon(.all, "rectangle.split.3x1", "Доска · все проекты")
             icon(.map, "point.3.filled.connected.trianglepath.dotted", "Карта агентов")
+            icon(.rating, "chart.bar.xaxis", "Рейтинг моделей")
             icon(.extensions, "puzzlepiece.extension", "Плагины и навыки")
             Spacer()
         }

@@ -14,9 +14,11 @@ models can review each other blindly so you see which one actually did the bette
   calibration). The best-rated author writes the final summary.
 - **Team mode.** One model leads and the other two review and push back, for up to N rounds, until they agree
   or the dispute is escalated to you.
-- **Blind judge and model rating.** After a task ends, a model from a different family scores every step
-  (work / review / summary). Scores add up to a per-model rating you can slice by period and step type.
-  You can override any score.
+- **Blind judge and model rating.** After a task ends (or a chat goes quiet for 20 minutes), a model from a different
+  family scores every step (work / review / summary) and lists the claims it checked; if it is unavailable, a third
+  family steps in. The rating screen shows averages with 95% intervals, trends, per-criterion charts, a Bradley–Terry
+  pairwise rating from "three opinions", judge-vs-you agreement and judge-free signals (review rounds, merged PRs).
+  You can override any score and choose how the average is computed.
 - **Worktree per task and chat.** Tasks run in parallel on their own branches with their own `PORT`, an env and
   packages setup script, PR status from `gh`, and running dev servers.
 - **Flows.** Templates of stages (analysis, plan, work, review, verification, summary). Each stage can use

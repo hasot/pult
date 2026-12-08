@@ -134,6 +134,8 @@ struct TaskItem: Codable, Identifiable, Hashable {
     var scores: [StepScore]? = nil
     /// Последняя попытка судьи не удалась — почему (снимается при следующей удачной).
     var judgeError: String? = nil
+    /// Объективные сигналы задачи — без судьи: как прошли ревью этапов (Rating.swift). Статус PR — в `pr`.
+    var outcome: TaskOutcome? = nil
     /// Все PR задачи: основной (ветка задачи) и остальные.
     var allPRs: [PRInfo] { (pr.map { [$0] } ?? []) + (morePRs ?? []) }
     /// Чужой PR, который меня тегнули отревьюить (запрос из Slack): статус, апрув, CI — из gh.
@@ -207,12 +209,33 @@ struct StepScore: Codable, Hashable, Identifiable {
     var judgedAt: Date = Date()
     /// Моя оценка 1–5 — главнее оценки судьи.
     var mine: Int? = nil
+    /// Что судья проверил сам: «утверждение → верно/неверно/не могу определить (источник)».
+    var checked: [String]? = nil
+    /// Один прогон «трёх мнений»: ответы с одинаковым group сравниваются попарно (рейтинг Брэдли — Терри).
+    var group: String? = nil
 
     var judgeValue: Double { Double(accuracy + evidence + completeness + applicability + calibration) / 5 }
     var value: Double { mine.map(Double.init) ?? judgeValue }
 
     static let criteria = ["точность", "доказательность", "полнота", "применимость", "калибровка"]
     var criteriaValues: [Int] { [accuracy, evidence, completeness, applicability, calibration] }
+}
+
+/// Чем кончилось ревью работы модели во флоу: приняли с первого раза, после доработок или спор ушёл человеку.
+struct ReviewOutcome: Codable, Hashable {
+    var engine: String      // автор проверяемого этапа
+    var model: String
+    var stage: String       // этап проверки
+    var rounds: Int         // сколько раз проверяющий выносил вердикт
+    var accepted: Bool
+    var firstPass: Bool     // ПРИНЯТО с первого раунда
+}
+
+/// Объективные сигналы задачи: кто главный автор и как прошли ревью.
+struct TaskOutcome: Codable, Hashable {
+    var engine: String      // модель, сделавшая больше всего работы, — ей засчитывается PR
+    var model: String
+    var reviews: [ReviewOutcome] = []
 }
 
 // MARK: - Feed (дело задачи)
