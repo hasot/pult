@@ -1,0 +1,79 @@
+name: Release
+
+# Push a tag like v0.1.0 -> builds Pult-<version>.dmg/.zip and uploads them to a DRAFT release.
+# Without secrets the build is ad-hoc signed (users need the Gatekeeper workaround).
+# Optional secrets (docs/RELEASING.md):
+#   MACOS_CERTIFICATE_P12        base64 of the exported "Developer ID Application" .p12
+#   MACOS_CERTIFICATE_PASSWORD   password of that .p12
+#   NOTARY_APPLE_ID              Apple ID email of the developer account
+#   NOTARY_TEAM_ID               10-character Team ID
+#   NOTARY_PASSWORD              app-specific password from appleid.apple.com
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+      HAS_NOTARY: ${{ secrets.NOTARY_APPLE_ID != '' && secrets.NOTARY_TEAM_ID != '' && secrets.NOTARY_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # build number = commit count
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Import signing certificate
+        if: env.HAS_CERT == 'true'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"
+          KC_PASS=$(uuidgen)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          ID=$(security find-identity -v -p codesigning "$KC" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')
+          [ -n "$ID" ] || { echo "No Developer ID Application identity in the .p12"; exit 1; }
+          echo "PULT_SIGN_ID=$ID" >> "$GITHUB_ENV"
+          echo "PULT_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+
+      - name: Store notarization credentials
+        if: env.HAS_CERT == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          APP_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials pult-ci --apple-id "$APPLE_ID" --team-id "$TEAM_ID" \
+            --password "$APP_PASSWORD" --keychain "$PULT_KEYCHAIN"
+          echo "PULT_NOTARY_PROFILE=pult-ci" >> "$GITHUB_ENV"
+          echo "PULT_NOTARY_KEYCHAIN=$PULT_KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Build, package, upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULT_REPO: ${{ github.repository }}
+        run: PULT_VERSION="${GITHUB_REF_NAME#v}" bin/make-release.sh --publish
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pult-${{ github.ref_name }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/*.sha256

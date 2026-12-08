@@ -194,10 +194,12 @@ extension AppStore {
     /// «пн,ср,пт» / «1,3,5» / «будни» / «каждый день».
     nonisolated static func parseDays(_ s: String) -> [Int] {
         let l = s.lowercased()
-        if l.contains("будн") { return [1, 2, 3, 4, 5] }
-        if l.contains("кажд") || l == "*" || l.isEmpty { return [] }
+        if l.contains("будн") || l.contains("weekday") { return [1, 2, 3, 4, 5] }
+        if l.contains("кажд") || l.contains("daily") || l.contains("every") || l == "*" || l.isEmpty { return [] }
+        let en = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
         return l.split(whereSeparator: { ", ".contains($0) }).compactMap { p in
             if let n = Int(p), (1...7).contains(n) { return n }
+            if let i = en.firstIndex(of: String(p.prefix(3))) { return i + 1 }
             return PultSchedule.dayNames.firstIndex(of: String(p.prefix(2))).map { $0 + 1 }
         }.sorted()
     }

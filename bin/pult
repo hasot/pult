@@ -19,7 +19,7 @@
 
   pult schedule list                         — расписания: правило, следующий и последний запуск
   pult schedule add --title "Статистика" --project my-app [--template chat] [--engine claude|codex|gemini]
-                    [--days "пн,ср,пт"|будни|"каждый день"] [--time 09:00] [--every-hours 6] [--body "задание"]
+                    [--days "пн,ср,пт"|будни|"каждый день"|mon,wed|weekdays|daily] [--time 09:00] [--every-hours 6] [--body "задание"]
   pult schedule add --title "Ретро недели" --kind retro --days пт --time 18:00
   pult schedule run|pause|resume|remove <id|название>
   pult retro                                 — собрать ретро недели сейчас (экран «Ретро» и Обсидиан)

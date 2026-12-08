@@ -7,6 +7,37 @@ models can review each other blindly so you see which one actually did the bette
 > **Status:** early prototype (0.1). The interface and agent prompts are in Russian for now.
 > [README на русском](README.ru.md)
 
+## Install
+
+1. Download `Pult-<version>.dmg` from [Releases](https://github.com/hasot/pult/releases/latest).
+2. Open the DMG and drag **Pult** onto **Applications**.
+3. Start Pult from Applications or Launchpad (the app is called «Пульт»).
+
+**"Pult can't be opened" or "Apple could not verify…".** Builds that are not notarized yet are blocked
+by Gatekeeper on first launch. Allow Pult once, using any one of these:
+
+- **System Settings → Privacy & Security**, scroll down to the message about Pult, click **Open Anyway**
+  and confirm. This works on every macOS version.
+- On macOS 14: right-click Pult.app in Finder → **Open** → **Open**.
+- In Terminal: `xattr -dr com.apple.quarantine /Applications/Pult.app`
+
+Notarized builds open after the usual "downloaded from the internet" confirmation.
+
+**First launch.** The setup wizard checks what is on your Mac and walks you through the rest:
+
+- At least one engine must be installed and logged in: `claude` (Claude Code), `codex` (Codex CLI) or `agy`
+  (Gemini through Antigravity). Log in from Terminal first, then start Pult.
+- Node.js with npm: the wizard installs the ACP adapters for Claude Code and Codex with npm into
+  `~/Library/Application Support/Pult/adapters`.
+- Xcode Command Line Tools (`xcode-select --install`) for `git` and `python3`, which the bundled `pult` CLI uses.
+- Then a setup agent looks around (`pult scan`), suggests projects and an Obsidian vault, and adds only what you approve.
+
+Pult reads your login shell environment at start (`zsh -lic env`), so `PATH` and API keys from `~/.zshrc`
+work even when it is opened from Finder. macOS may ask Pult for access to folders such as Documents where your
+projects live; agents need that access to work there.
+
+To update, replace Pult.app with the one from a newer DMG. Your data stays in `~/Library/Application Support/Pult`.
+
 ## Highlights
 
 - **Three opinions, blind cross-review.** Claude, Codex and Gemini answer the same question independently,
@@ -24,6 +55,11 @@ models can review each other blindly so you see which one actually did the bette
 - **Flows.** Templates of stages (analysis, plan, work, review, verification, summary). Each stage can use
   its own engine and model.
 - **Case file.** Every task keeps a feed, decisions and a summary. Optionally it is mirrored to an Obsidian vault.
+- **Schedules.** Run a flow or a chat in a project on a schedule (weekdays at 09:00, every 6 hours…), with run history,
+  pause and "run now". Missed runs catch up once when Pult starts. The Schedule screen also shows what is running now.
+- **Weekly retro.** Every Friday Pult counts the week without a model (tasks, merged PRs, errors, how often you had to
+  step in, usage, model scores, review outcomes), then a model writes what went well, what went badly, how each model
+  did and what to change next week. It shows up in Pult and in Obsidian.
 - **Overview screens.** Process tree per agent with CPU/RAM, plugins and skills map, launchd services,
   Linear board (read-only), usage per model.
 - **AI-driven setup.** On first launch Pult checks what is installed and installs the ACP adapters. Then
@@ -32,14 +68,16 @@ models can review each other blindly so you see which one actually did the bette
 
 ## Requirements
 
-- macOS 14+, Swift 5.10+ toolchain (Xcode or Command Line Tools)
+- macOS 14+ (Apple silicon or Intel)
 - At least one engine, already logged in:
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex CLI](https://github.com/openai/codex) (`codex`),
   or Gemini through the Antigravity CLI (`agy`)
 - Node.js and npm (for the ACP adapters of Claude Code and Codex)
 - Optional: `gh` (PR status), `LINEAR_API_KEY` in your shell (Linear board), Obsidian
 
-## Run
+## Run from source
+
+Building needs a Swift 5.10+ toolchain (Xcode or Command Line Tools).
 
 ```bash
 git clone https://github.com/hasot/pult && cd pult
@@ -48,6 +86,9 @@ bin/pult-app                          # builds a release binary and starts Pult
 ```
 
 On first launch, follow the setup: install the adapters, then let the setup agent find your projects.
+
+`bin/build-app.sh` writes `Pult.app` into the repo root. Release builds (DMG, zip, signing, notarization)
+are described in [docs/RELEASING.md](docs/RELEASING.md).
 
 ## ⚠️ Safety
 
@@ -65,6 +106,8 @@ pult project add ~/code/my-app --group Work      # add a project
 pult config set vault ~/Documents/Notes          # settings: vault, vaultFolder, worktreeSetup, envDonors, requestsDir, adapters
 pult task create --project my-app --template chat --title "…" --body "…"
 pult task status <id> | answer <id> "text" | stop <id> | resume <id>
+pult schedule list | add --title "…" --project my-app --days weekdays --time 09:00 --body "…" | run <id>
+pult retro                                       # build the weekly retro now
 ```
 
 Data lives in `~/Library/Application Support/Pult` (`PULT_SUPPORT` overrides it, which is useful for a test instance).

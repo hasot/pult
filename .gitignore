@@ -2,3 +2,5 @@
 adapters/node_modules/
 *.app
 .DS_Store
+.build-app/
+dist/

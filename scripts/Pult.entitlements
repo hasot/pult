@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the hardened-runtime (Developer ID) build. Pult is not sandboxed.
+  Agents started by Pult may run `osascript` against other apps; under the hardened
+  runtime macOS attributes those Apple Events to Pult, so it needs this entitlement
+  (paired with NSAppleEventsUsageDescription in Info.plist) for the consent prompt to appear.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+</dict>
+</plist>
