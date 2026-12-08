@@ -13,6 +13,10 @@ struct TaskDetailView: View {
     @State private var thread = ""
     /// Лента внизу — тогда новые сообщения её докручивают; пролистал вверх почитать — не дёргаю.
     @State private var stickToBottom = true
+    /// Сколько последних сообщений ленты показывать: длинная задача целиком (сотни шагов, ответы по 10 тыс. символов)
+    /// вешала Пульт на раскладке при каждом новом шаге агента.
+    @State private var shown = Self.feedPage
+    static let feedPage = 40
     /// Страница задачи (как в Jira) вместо чатов; с доски открывается она.
     @State private var page = false
     @State private var confirmRemove: [String]? = nil
@@ -58,6 +62,7 @@ struct TaskDetailView: View {
                 restoreView(t)
             }
             .onChange(of: taskId) { _, id in
+                shown = Self.feedPage
                 if let nt = store.task(id) { restoreView(nt) }
             }
             .onChange(of: page) { _, p in store.rememberView(taskId, thread: thread, page: p) }
@@ -427,8 +432,12 @@ struct TaskDetailView: View {
         }
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(list) { it in
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if list.count > shown {
+                        Button("Показать более ранние · ещё \(list.count - shown)") { shown += Self.feedPage }
+                            .buttonStyle(.link).font(.system(size: 12)).frame(maxWidth: .infinity)
+                    }
+                    ForEach(list.suffix(shown)) { it in
                         switch it {
                         case .event(let e): FeedRow(event: e, roles: roles, onDiscuss: e.kind == .agent || e.kind == .chat ? { ev in
                             let text = AppStore.cleanAgentText(ev.text)
@@ -466,7 +475,7 @@ struct TaskDetailView: View {
             }
             .onChange(of: stream?.text.count ?? 0) { _, _ in if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: ((thread.isEmpty ? store.activity[t.id]?.text : nil) ?? store.threadActivity[k]?.text) ?? "") { _, _ in if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: thread) { _, _ in stickToBottom = true; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: thread) { _, _ in stickToBottom = true; shown = Self.feedPage; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { proxy.scrollTo("bottom", anchor: .bottom) } }
         }
         }
     }
@@ -838,9 +847,51 @@ struct AgentMessage: View {
                 .padding(.leading, 32)
                 .padding(tint == nil ? 0 : 10)
                 .background(tint == nil ? Color.clear : Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
+            if !live { MediaLinks(text: text).padding(.leading, 32) }
         }
         .contentShape(Rectangle())
         .onHover { hover = $0 }
+    }
+}
+
+/// Файлы-медиа из ответа модели (скрины, видео, звук) — кнопками: открыть в Просмотре/QuickTime или показать в Finder.
+/// Внутри Пульта не рисуем и не проигрываем: тяжёлые картинки и видео вешали ленту.
+struct MediaLinks: View {
+    let text: String
+
+    static let exts = "png|jpe?g|gif|webp|heic|mp4|mov|m4v|webm|mp3|m4a|wav|aac|pdf"
+    static func paths(_ text: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: #"(?:~|/)[^\s`'"<>()\[\]*]+\.(?:"# + exts + ")\\b", options: .caseInsensitive) else { return [] }
+        var seen = Set<String>()
+        return re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { m in
+            guard let r = Range(m.range, in: text) else { return nil }
+            let p = String(text[r]).expandingTilde
+            guard seen.insert(p).inserted, FileManager.default.fileExists(atPath: p) else { return nil }
+            return p
+        }
+    }
+
+    var body: some View {
+        let files = Self.paths(text)
+        if !files.isEmpty {
+            FlowLayout(spacing: 6) {
+                ForEach(files.prefix(24), id: \.self) { p in
+                    let ext = (p as NSString).pathExtension.lowercased()
+                    let icon = ["mp4", "mov", "m4v", "webm"].contains(ext) ? "film" : ["mp3", "m4a", "wav", "aac"].contains(ext) ? "waveform" : ext == "pdf" ? "doc" : "photo"
+                    Button { NSWorkspace.shared.open(URL(fileURLWithPath: p)) } label: {
+                        Label((p as NSString).lastPathComponent, systemImage: icon).font(.system(size: 11)).lineLimit(1)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Color(hex: 0x262A30), in: Capsule())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Palette.text)
+                    .help(p.replacingOccurrences(of: Paths.home, with: "~") + " — открыть")
+                    .contextMenu {
+                        Button("Открыть") { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }
+                        Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1124,5 +1175,43 @@ private extension View {
         } else {
             self
         }
+    }
+}
+
+/// Строки, переносящиеся по ширине (чипы файлов).
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(subviews, width: proposal.width ?? .infinity)
+        return CGSize(width: rows.map(\.width).max() ?? 0, height: rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(rows.count - 1, 0)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in arrange(subviews, width: bounds.width) {
+            var x = bounds.minX
+            for i in row.items {
+                let s = subviews[i].sizeThatFits(.unspecified)
+                subviews[i].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
+                x += s.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> [(items: [Int], width: CGFloat, height: CGFloat)] {
+        var rows: [(items: [Int], width: CGFloat, height: CGFloat)] = []
+        for (i, v) in subviews.enumerated() {
+            let s = v.sizeThatFits(.unspecified)
+            if let last = rows.last, last.width + spacing + s.width <= width {
+                rows[rows.count - 1].items.append(i)
+                rows[rows.count - 1].width += spacing + s.width
+                rows[rows.count - 1].height = max(last.height, s.height)
+            } else {
+                rows.append(([i], s.width, s.height))
+            }
+        }
+        return rows
     }
 }
