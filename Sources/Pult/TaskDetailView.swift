@@ -516,6 +516,9 @@ struct TaskDetailView: View {
                     .padding(12).background(Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: 0x5A4520)))
                 }
+                if !(t.scores ?? []).isEmpty || !store.unjudgedSteps(t.id).isEmpty {
+                    CollapsibleSection(id: "scores", title: "Оценки моделей") { TaskScoresPanel(task: t) }
+                }
                 CollapsibleSection(id: "report", title: "Отчёт") {
                     Text(t.summary.isEmpty ? "Появится после этапа «Итог». Задача не закроется без него." : t.summary)
                         .font(.system(size: 12)).foregroundStyle(t.summary.isEmpty ? Palette.muted : Palette.text).textSelection(.enabled)
@@ -526,9 +529,6 @@ struct TaskDetailView: View {
                                 .font(.system(size: 12)).lineLimit(5)
                         }
                     }
-                }
-                if !(t.scores ?? []).isEmpty || !store.unjudgedSteps(t.id).isEmpty {
-                    CollapsibleSection(id: "scores", title: "Оценки моделей") { TaskScoresPanel(task: t) }
                 }
                 if !store.usageRows(taskId: t.id).isEmpty {
                     CollapsibleSection(id: "usage", title: "Расход") { usageBlock(t, roles) }
