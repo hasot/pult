@@ -82,6 +82,10 @@ final class AppStore: ObservableObject {
     @Published var judgingNow: Int?
     /// Когда судья последний раз брался за неоконченный чат и сколько шагов там было (Judge.swift, judgeIdleChats).
     var judgeTried: [Int: (at: Date, left: Int)] = [:]
+    /// Расписания (Schedules.swift) и ретро недели (Retro.swift).
+    @Published var schedules: [PultSchedule] = []
+    @Published var retroRunning = false
+    @Published var retroVersion = 0
 
     /// Название чата: "" — первый чат задачи («Чат 1»), иначе дополнительный.
     func chatTitle(_ t: TaskItem, _ th: String) -> String {
@@ -418,8 +422,9 @@ final class AppStore: ObservableObject {
                 self?.readInbox(); self?.relaunchIfUpdated()
             }
         }
+        loadSchedules()
         judgeTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.judgeIdleChats() }
+            Task { @MainActor in self?.judgeIdleChats(); self?.checkSchedules() }
         }
         schedule()
     }
@@ -1530,6 +1535,17 @@ final class AppStore: ObservableObject {
                   let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
             if f.pathExtension == "update" {
                 if let tid = o["task"] as? Int { updateBacklog(tid, o) }
+                continue
+            }
+            if let action = o["action"] as? String, action.hasPrefix("schedule-") || action == "retro-run" {
+                let r: String
+                if action == "retro-run" {
+                    r = retroRunning ? "ERR: ретро уже собирается" : "OK: собираю ретро за 7 дней — появится на экране «Ретро» и в Обсидиане"
+                    if !retroRunning { Task { @MainActor in await self.runRetro() } }
+                } else {
+                    r = scheduleCommand(action, o)
+                }
+                if let reply = o["reply_to"] as? String { try? r.write(toFile: reply, atomically: true, encoding: .utf8) }
                 continue
             }
             if let action = o["action"] as? String, action.hasPrefix("project-") {

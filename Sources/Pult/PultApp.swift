@@ -63,6 +63,27 @@ struct PultApp: App {
                 exit(0)
             }
         }
+        if CommandLine.arguments.contains("--schedule-test") {   // команды расписаний на копии (PULT_SUPPORT=…, PULT_JOBS — JSON-массив команд)
+            Task { @MainActor in
+                let st = AppStore()
+                let jobs = (try? JSONSerialization.jsonObject(with: Data((ProcessInfo.processInfo.environment["PULT_JOBS"] ?? "[]").utf8))) as? [[String: Any]] ?? []
+                for j in jobs { print(">", j["action"] as? String ?? "", "→", st.scheduleCommand(j["action"] as? String ?? "", j)) }
+                exit(0)
+            }
+        }
+        if CommandLine.arguments.contains("--retro-test") {   // ретро недели на копии данных (PULT_SUPPORT=копия, PULT_VAULT=тестовый волт)
+            Task { @MainActor in
+                let st = AppStore()
+                st.schedules = []   // в тесте — без расписаний
+                let to = Date(), from = to.addingTimeInterval(-7 * 86400)
+                let rt = st.retroTasks(from: from, to: to)
+                print("tasks:", rt.count)
+                if ProcessInfo.processInfo.environment["PULT_STATS_ONLY"] != nil { print(st.retroStats(rt, from: from, to: to)); exit(0) }
+                let r = await st.runRetro()
+                print(r.ok, r.text, AppStore.retroDir.path)
+                exit(0)
+            }
+        }
         if CommandLine.arguments.contains("--council-test") {   // прогон обсуждения на пустых данных (PULT_SUPPORT=…)
             Task { @MainActor in
                 let st = AppStore()
@@ -155,7 +176,7 @@ enum BoardLayout {
 }
 
 enum Screen: Hashable {
-    case home, all, inbox, requests, map, history, extensions, project(UUID), group(String), processes, agents, templates, memory, services, settings, rating
+    case home, all, inbox, requests, map, history, extensions, project(UUID), group(String), processes, agents, templates, memory, services, settings, rating, schedules, retro
 }
 
 struct RootView: View {
@@ -203,6 +224,8 @@ struct RootView: View {
                     case .services: ServicesView()
                     case .settings: SettingsView()
                     case .rating: RatingView(openTask: $openTask)
+                    case .schedules: SchedulesView(openTask: $openTask, screen: $screen)
+                    case .retro: RetroView()
                     }
                 }
             }
@@ -300,6 +323,8 @@ struct Sidebar: View {
                     item(.history, "История", "clock.arrow.circlepath")
                     item(.map, "Карта агентов", "point.3.filled.connected.trianglepath.dotted")
                     item(.rating, "Рейтинг моделей", "chart.bar.xaxis")
+                    item(.retro, "Ретро недели", "text.badge.checkmark")
+                    item(.schedules, "Расписание", "calendar.badge.clock", dot: store.schedules.contains { !$0.paused && $0.runs.first?.ok == false } ? Palette.danger : nil)
                     SectionTitle(text: "Система").padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 4)
                     item(.agents, "Агенты", "person.2")
                     item(.extensions, "Плагины и навыки", "puzzlepiece.extension")

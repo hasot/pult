@@ -254,7 +254,7 @@ struct ServicesView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Вход для скриптов").font(.system(size: 14, weight: .semibold))
                         Text("Скрипты могут ставить задачи в Пульт: проекты — \(store.projects.map(\.name).joined(separator: ", ")); флоу — \(store.templates.map(\.id).joined(separator: ", ")).").font(.system(size: 12)).foregroundStyle(Palette.muted)
-                        Text("~/projects/pult/bin/pult task create --project <проект> --template <флоу> --title \"…\" --body \"…\"")
+                        Text("\((Paths.pultBin as NSString).abbreviatingWithTildeInPath)/pult task create --project <проект> --template <флоу> --title \"…\" --body \"…\"")
                             .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                             .padding(10).background(Color(hex: 0x15171A), in: RoundedRectangle(cornerRadius: 8))
                         EmptyView()

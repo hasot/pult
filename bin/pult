@@ -16,6 +16,13 @@
   pult project remove <имя|папка>            — только проект без задач
   pult config show | get <ключ> | set <ключ> <значение> | unset <ключ>
      ключи: vault, vaultFolder, adapters, worktreeSetup, envDonors, requestsDir, onboarded
+
+  pult schedule list                         — расписания: правило, следующий и последний запуск
+  pult schedule add --title "Статистика" --project my-app [--template chat] [--engine claude|codex|gemini]
+                    [--days "пн,ср,пт"|будни|"каждый день"] [--time 09:00] [--every-hours 6] [--body "задание"]
+  pult schedule add --title "Ретро недели" --kind retro --days пт --time 18:00
+  pult schedule run|pause|resume|remove <id|название>
+  pult retro                                 — собрать ретро недели сейчас (экран «Ретро» и Обсидиан)
 """
 import argparse, glob, json, os, subprocess, sys, time, uuid
 SUPPORT = os.environ.get("PULT_SUPPORT") or os.path.expanduser("~/Library/Application Support/Pult")
@@ -72,7 +79,7 @@ def send(job, wait=True):
     for _ in range(30):
         if os.path.exists(reply):
             out = open(reply).read().strip(); os.remove(reply); print(out)
-            sys.exit(1 if out.startswith("ошибка") else 0)
+            sys.exit(1 if out.startswith(("ошибка", "ERR")) else 0)
         time.sleep(1)
     sys.exit("Пульт не ответил за 30 сек — он запущен?")
 
@@ -228,8 +235,26 @@ cf.add_parser("get").add_argument("key")
 x = cf.add_parser("set"); x.add_argument("key"); x.add_argument("value")
 cf.add_parser("unset").add_argument("key")
 sub.add_parser("scan")
+sc = sub.add_parser("schedule").add_subparsers(dest="cmd", required=True)
+sc.add_parser("list")
+x = sc.add_parser("add")
+x.add_argument("--title", required=True); x.add_argument("--kind", default="task", choices=["task", "retro"])
+x.add_argument("--project"); x.add_argument("--template"); x.add_argument("--engine", choices=["claude", "codex", "gemini"])
+x.add_argument("--days"); x.add_argument("--time"); x.add_argument("--every-hours", type=int); x.add_argument("--body")
+for n in ("run", "pause", "resume", "remove"):
+    sc.add_parser(n).add_argument("id")
+sub.add_parser("retro")
 a = p.parse_args()
-if a.obj == "project": project(a)
+if a.obj == "schedule":
+    job = {"action": "schedule-" + a.cmd}
+    if a.cmd == "add":
+        for k in ("title", "kind", "project", "template", "engine", "days", "time", "every_hours", "body"):
+            v = getattr(a, k)
+            if v is not None: job[k] = v
+    elif a.cmd != "list": job["id"] = a.id
+    send(job)
+elif a.obj == "retro": send({"action": "retro-run"})
+elif a.obj == "project": project(a)
 elif a.obj == "config": config(a)
 elif a.obj == "scan": scan(a)
 elif a.cmd == "create": create(a)
