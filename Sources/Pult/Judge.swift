@@ -99,6 +99,7 @@ extension AppStore {
     func enqueueJudge(_ id: Int, force: Bool = false) {
         guard force || Self.autoJudge, !judgeQueue.contains(id), judgingNow != id, !unjudgedSteps(id).isEmpty else { return }
         judgeQueue.append(id)
+        save()
         pumpJudge()
     }
 
@@ -107,7 +108,14 @@ extension AppStore {
         for t in tasks.sorted(by: { $0.updatedAt > $1.updatedAt }) { enqueueJudge(t.id, force: true) }
     }
 
-    func stopJudgeQueue() { judgeQueue.removeAll() }
+    func stopJudgeQueue() { judgeQueue.removeAll(); save() }
+
+    /// Очередь, сохранённая прошлым запуском: убираю задачи, которых нет или где уже нечего оценивать, и продолжаю.
+    func resumeJudgeQueue() {
+        var seen = Set<Int>()
+        judgeQueue = judgeQueue.filter { seen.insert($0).inserted && task($0) != nil }
+        pumpJudge()
+    }
 
     /// Чаты, которые не закрывают, — тоже оценить: модель молчит 20 минут, и в задаче есть новые шаги.
     /// Только свежие задачи (3 дня): старые — кнопкой «Оценить старые задачи», это токены.
@@ -133,6 +141,7 @@ extension AppStore {
         Task { @MainActor in
             await judgeTask(id)
             judgingNow = nil
+            save()
             pumpJudge()
         }
     }
@@ -243,7 +252,8 @@ extension AppStore {
     /// Запасной судья через ACP (Gemini: у Antigravity CLI нет режима «только чтение» — запрет в самом промпте).
     func runJudgeACP(_ judge: Engine, prompt: String, cwd: String) async -> (text: String?, error: String?, who: String) {
         let s = AgentSession(engine: judge, model: "", roleId: "judge", cwd: cwd)
-        defer { s.close() }
+        judgeSession = s
+        defer { s.close(); if judgeSession === s { judgeSession = nil } }
         do {
             try await s.open(cwd: cwd)
             let reply = try await withThrowingTaskGroup(of: String?.self) { g in

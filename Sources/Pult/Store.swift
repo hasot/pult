@@ -45,6 +45,7 @@ private struct PersistedState: Codable {
     var tasks: [TaskItem] = []
     var nextTaskId: Int = 1
     var groups: [String]? = nil   // порядок папок в сайдбаре
+    var judgeQueue: [Int]? = nil  // очередь судьи (вместе с той, что оценивалась) — переживает перезапуск
 }
 
 @MainActor @Observable
@@ -124,6 +125,8 @@ final class AppStore {
     var judgeQueue: [Int] = []
     var judgingNow: Int?
     /// Когда судья последний раз брался за неоконченный чат и сколько шагов там было (Judge.swift, judgeIdleChats).
+    /// Сессия судьи (Gemini по ACP) — погасить при самоперезапуске.
+    @ObservationIgnored var judgeSession: AgentSession?
     @ObservationIgnored var judgeTried: [Int: (at: Date, left: Int)] = [:]
     /// Расписания (Schedules.swift) и ретро недели (Retro.swift).
     var schedules: [PultSchedule] = []
@@ -500,6 +503,7 @@ final class AppStore {
             guard !AppStore.isTestRun else { return }
             Task { @MainActor in self?.judgeIdleChats(); self?.checkSchedules() }
         }
+        if !AppStore.isTestRun { resumeJudgeQueue() }
         schedule()
         // выход из Пульта — дописать state.json и ленты, не теряя последних четверти секунды:
         // и при обычном закрытии, и при exit() (самоперезапуск, тестовые режимы)
@@ -538,9 +542,12 @@ final class AppStore {
               let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return }
         // пока бинарник ещё пишется (swift build / build-app.sh) — подождать следующий тик
         guard Date().timeIntervalSince(now) > 10 else { return }
-        guard !tasks.contains(where: { !$0.isExternal && ($0.status == .running || $0.status == .queue) }), judgingNow == nil, settingUp.isEmpty else { return }
+        // судья не держит обновление: его очередь (с текущей задачей впереди) сохранится в state.json, оценки пишутся по ходу,
+        // новая версия продолжит с того же места — иначе фоновая дооценка на часы откладывала бы перезапуск
+        guard !tasks.contains(where: { !$0.isExternal && ($0.status == .running || $0.status == .queue) }), settingUp.isEmpty else { return }
         flushSave(sync: true)
         for a in liveAgents { ProcessTree.killTree(root: a.pid) }
+        if let j = judgeSession { ProcessTree.killTree(root: j.pid) }
         func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let bundle = Bundle.main.bundleURL
         let cmd = bundle.pathExtension == "app"
@@ -570,6 +577,7 @@ final class AppStore {
         tasks = s.tasks
         nextTaskId = s.nextTaskId
         groups = s.groups ?? []
+        judgeQueue = s.judgeQueue ?? []
     }
 
     /// Сохранение state.json: изменения за четверть секунды сливаются в одну запись, кодирование и запись — в фоне
@@ -587,7 +595,8 @@ final class AppStore {
     /// Записать state.json сейчас. sync — дождаться записи (перед выходом из приложения).
     func flushSave(sync: Bool = false) {
         saveScheduled = false
-        let s = PersistedState(projects: projects, tasks: tasks, nextTaskId: nextTaskId, groups: groups)
+        let s = PersistedState(projects: projects, tasks: tasks, nextTaskId: nextTaskId, groups: groups,
+                                   judgeQueue: (judgingNow.map { [$0] } ?? []) + judgeQueue.filter { $0 != judgingNow })
         let url = Paths.state
         let work = {
             let enc = JSONEncoder()
