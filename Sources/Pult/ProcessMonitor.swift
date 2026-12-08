@@ -153,6 +153,9 @@ final class ProcessMonitor {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var sampling = false
     @ObservationIgnored private let sampler = Sampler()
+    /// Номер замера: результат, снятый раньше уже применённого, отбрасываю (фоновый мог задержаться после sample()).
+    @ObservationIgnored private var seq = 0
+    @ObservationIgnored private var appliedSeq = 0
     private static let queue = DispatchQueue(label: "pult.monitor", qos: .utility)
 
     struct Result {
@@ -249,11 +252,13 @@ final class ProcessMonitor {
         sampling = true
         let roots = attribution?() ?? []
         let sampler = self.sampler
+        seq += 1
+        let n = seq
         Self.queue.async {
             let r = sampler.collect(roots: roots)
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.apply(r)
+                    self?.apply(r, n)
                     self?.sampling = false
                 }
             }
@@ -264,10 +269,14 @@ final class ProcessMonitor {
     func sample() {
         let roots = attribution?() ?? []
         let sampler = self.sampler
-        apply(Self.queue.sync { sampler.collect(roots: roots) })
+        seq += 1
+        let n = seq
+        apply(Self.queue.sync { sampler.collect(roots: roots) }, n)
     }
 
-    private func apply(_ r: Result) {
+    private func apply(_ r: Result, _ n: Int) {
+        guard n > appliedSeq else { return }
+        appliedSeq = n
         snapshot = r.snapshot
         parents = r.parents
         children = r.children

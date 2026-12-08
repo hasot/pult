@@ -26,8 +26,7 @@ extension AppStore {
         threadActivity[k] = ("Запускаю Claude Code, Codex и Gemini", Date())
         _ = t
         Task { @MainActor in
-            while settingUp.contains(id) { try? await Task.sleep(nanoseconds: 1_000_000_000) }   // ждём worktree и пакеты
-            guard let t = task(id) else { return }
+            guard await waitForSetup(id), let t = task(id) else { threadActivity[k] = nil; settleChatStatus(id); return }   // ждём worktree и пакеты
             let cwd = t.worktree.isEmpty ? (project(t.projectId)?.path ?? Paths.home) : t.worktree
             if work == nil, isThree(t, th) { await runThree(id, th: th, topic: topic, cwd: cwd, env: taskEnv(id)); return }
             await runCouncil(id, th: th, topic: topic, author: author, work: work, cwd: cwd, env: taskEnv(id))

@@ -116,7 +116,7 @@ final class AppStore {
     var threadActivity: [String: (text: String, since: Date)] = [:]
     @ObservationIgnored private var threadChats: [String: AgentSession] = [:]
     /// Обсуждения втроём: вкладка → сессии участников (чтобы «Стоп» и закрытие вкладки их гасили).
-    @ObservationIgnored var councils: [String: [AgentSession]] = [:]
+    var councils: [String: [AgentSession]] = [:]
     /// Комментарии пользователя к идущему обсуждению — участники получат их в следующем раунде.
     @ObservationIgnored var councilInbox: [String: [String]] = [:]
     static func tkey(_ id: Int, _ th: String) -> String { "\(id)#\(th)" }
@@ -308,6 +308,17 @@ final class AppStore {
 
     /// Когда каждый чат последний раз получал сообщение — чтобы следующим сообщением дослать, что за это время сделали другие чаты.
     @ObservationIgnored var lastTurnAt: [String: Date] = [:]
+    /// Растёт при «Стоп» и закрытии задачи: чат, который ждал worktree, после ожидания видит, что его отменили.
+    @ObservationIgnored var stopGen: [Int: Int] = [:]
+    /// Ждать, пока worktree задачи поднимется; false — пока ждали, задачу остановили или закрыли.
+    func waitForSetup(_ id: Int) async -> Bool {
+        let gen = stopGen[id] ?? 0
+        repeat {
+            while settingUp.contains(id) { try? await Task.sleep(nanoseconds: 300_000_000) }
+            restoreWorktreeIfNeeded(id)   // пока ждали, worktree могли удалить — поднимаю из ветки и жду снова
+        } while settingUp.contains(id)
+        return (stopGen[id] ?? 0) == gen && task(id).map { $0.archivedAt == nil } ?? false
+    }
 
     nonisolated static func chatReport(title: String, transcript: String) -> String? {
         let body = transcript.count > 60000 ? "…(начало переписки обрезано)…\n" + String(transcript.suffix(60000)) : transcript
@@ -363,7 +374,7 @@ final class AppStore {
             do {
                 var s = threadChats[k]
                 var first = false
-                while settingUp.contains(id) { try await Task.sleep(nanoseconds: 300_000_000) }
+                guard await waitForSetup(id) else { threadActivity[k] = nil; settleChatStatus(id); return }
                 let cwd = task(id).map { $0.worktree.isEmpty ? (project($0.projectId)?.path ?? Paths.home) : $0.worktree } ?? Paths.home
                 if s == nil || s?.engine != engine {
                     s?.close()
@@ -490,9 +501,19 @@ final class AppStore {
             Task { @MainActor in self?.judgeIdleChats(); self?.checkSchedules() }
         }
         schedule()
-        // выход из Пульта — дописать state.json и ленты, не теряя последних четверти секунды
+        // выход из Пульта — дописать state.json и ленты, не теряя последних четверти секунды:
+        // и при обычном закрытии, и при exit() (самоперезапуск, тестовые режимы)
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.flushSave(sync: true); AppStore.io.sync {} }
+        }
+        Self.live.add(self)
+        if !Self.exitHooked {
+            Self.exitHooked = true
+            atexit {
+                guard Thread.isMainThread else { AppStore.io.sync {}; return }
+                MainActor.assumeIsolated { for s in AppStore.live.allObjects where s.saveScheduled { s.flushSave(sync: true) } }
+                AppStore.io.sync {}
+            }
         }
     }
     @ObservationIgnored private var judgeTimer: Timer?
@@ -559,6 +580,9 @@ final class AppStore {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in MainActor.assumeIsolated { self?.flushSave() } }
     }
     @ObservationIgnored private var saveScheduled = false
+    /// Все живые хранилища (в тестовых режимах их бывает несколько) — чтобы дописать их при exit().
+    nonisolated(unsafe) private static let live = NSHashTable<AppStore>.weakObjects()
+    nonisolated(unsafe) private static var exitHooked = false
 
     /// Записать state.json сейчас. sync — дождаться записи (перед выходом из приложения).
     func flushSave(sync: Bool = false) {
@@ -904,7 +928,8 @@ final class AppStore {
                 if old.prState != r.prState, let st = r.prState, st != "OPEN" {
                     append(id, FeedEvent(kind: .system, text: st == "MERGED" ? "PR смёржен" : "PR закрыт"))
                 }
-                if tasks[i].isExternal && tasks[i].status != .done { applyRequestStatus(id, r) }
+                // isExternal = «ещё без worktree»; пока worktree поднимается в фоне, задача уже взята агентами
+                if tasks[i].isExternal && tasks[i].status != .done && !settingUp.contains(id) { applyRequestStatus(id, r) }
             } else {
                 let id = nextTaskId
                 nextTaskId += 1
@@ -957,7 +982,7 @@ final class AppStore {
     /// Разобрать запрос агентом Пульта: чат в worktree проекта с промптом слушателя (тред, задача Linear, формат отчёта)
     /// и твоей памятью. Только чтение — в Slack, Linear, GitHub ничего не уходит.
     func runRequestAnalysis(_ id: Int) {
-        guard let t = task(id), let r = t.request else { return }
+        guard let t = task(id), let r = t.request, !settingUp.contains(id), !chatBusy(id) else { return }   // уже разбирается
         if r.kind == "review-pr", let pr = r.pr { runRequestReview(id, pr: pr); return }
         let prompt = RequestsSync.analysisPrompt(key: r.key) ?? """
         Разбери запрос за пользователя (только чтение, ничего не отправляй): \(r.author) в \(r.where_): \(r.summary)
@@ -1100,7 +1125,7 @@ final class AppStore {
         if tpl.mode == "three" { t.mainCouncil = true; t.mainThree = true }   // «Команда: три мнения» — ведущего нет
         if tpl.stages.isEmpty { t.status = .idle }   // чат без флоу — работаю сам
         tasks.append(t)
-        save()
+        flushSave()   // новый номер задачи — на диск сразу: после сбоя тот же номер не должен достаться другой задаче
         append(id, FeedEvent(kind: .system, text: tpl.stages.isEmpty ? "Чат открыт (\(source))" : "Задача создана (\(source)) · флоу «\(tpl.name)»"))
         prepareWorktree(id)
         if linear == nil { linkLinear(id, from: title + "\n" + body) }
@@ -1119,7 +1144,7 @@ final class AppStore {
         let l = lane?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         t.lane = l.isEmpty ? nil : l
         tasks.append(t)
-        save()
+        flushSave()
         append(id, FeedEvent(kind: .system, text: "В бэклоге (\(source))\(t.lane.map { " · \($0)" } ?? "")"))
         return id
     }
@@ -1153,7 +1178,9 @@ final class AppStore {
         tasks[i].waitText = ""
         save()
         append(id, FeedEvent(kind: .system, text: tpl.stages.isEmpty ? "Открыт чат" : "Агенты запущены · флоу «\(tpl.name)»"))
-        if tasks[i].worktree.isEmpty && tasks[i].branch.isEmpty { prepareWorktree(id) } else { restoreWorktreeIfNeeded(id) }
+        // worktree уже поднимается (второй клик «Запустить» во время фонового git) — второй раз не начинаю
+        if settingUp.contains(id) {}
+        else if tasks[i].worktree.isEmpty && tasks[i].branch.isEmpty { prepareWorktree(id) } else { restoreWorktreeIfNeeded(id) }
         schedule()
     }
 
@@ -1161,7 +1188,7 @@ final class AppStore {
     /// git идёт в фоне (`worktree add` в большом репо — секунды): пока задача в settingUp, агенты её не берут
     /// и чаты ждут — так же, как ждут env и пакеты.
     private func prepareWorktree(_ id: Int) {
-        guard let t = task(id), let p = project(t.projectId) else { return }
+        guard !settingUp.contains(id), let t = task(id), let p = project(t.projectId) else { return }
         let repo = p.path, name = p.name
         let slug = t.title.slug.isEmpty ? "task" : t.title.slug
         settingUp.insert(id)
@@ -1176,6 +1203,13 @@ final class AppStore {
                 return (true, base, branch, wt, x.code, x.out)
             }
             var setup = false
+            // пока git работал, задачу закрыли или удалили — worktree не нужно, агентов не запускаю
+            if r.isGit, r.code == 0, task(id).map({ $0.archivedAt != nil }) ?? true {
+                _ = await Blocking.run { shell(["git", "-C", repo, "worktree", "remove", "--force", r.wt]) }
+                if task(id) != nil { update(id) { $0.branch = r.branch; $0.baseRef = r.base } }   // ветка остаётся задаче — поднимется, если вернёшься
+                settingUp.remove(id)
+                return
+            }
             if !r.isGit {
                 update(id) { $0.worktree = repo }
                 append(id, FeedEvent(kind: .system, text: "Папка проекта не git — работаем прямо в ней, без worktree"))
@@ -1184,7 +1218,7 @@ final class AppStore {
                 append(id, FeedEvent(kind: .system, text: "Создано worktree \(r.wt) · ветка \(r.branch)"))
                 setup = runSetup(id, repo: repo, worktree: r.wt)
             } else {
-                update(id) { $0.worktree = repo }
+                if task(id)?.worktree.isEmpty == true { update(id) { $0.worktree = repo } }
                 append(id, FeedEvent(kind: .error, text: "Не удалось создать worktree, работаем в папке проекта: \(r.out)"))
             }
             if !setup { settingUp.remove(id) }
@@ -1398,12 +1432,18 @@ final class AppStore {
     /// Удаление worktree с node_modules — секунды: git в фоне.
     func removeWorktree(_ id: Int) {
         guard let t = task(id), let p = project(t.projectId), !t.branch.isEmpty, t.worktree != p.path, !t.worktree.isEmpty else { return }
+        guard !settingUp.contains(id) else { return }
         let repo = p.path, wt = t.worktree, branch = t.branch
+        // путь убираю сразу, а на время удаления задача в settingUp: чат в этот момент подождёт и поднимет worktree заново
+        update(id) { $0.worktree = "" }
+        settingUp.insert(id)
         Task {
             let r = await Blocking.run { shell(["git", "-C", repo, "worktree", "remove", "--force", wt]) }
+            settingUp.remove(id)
             append(id, FeedEvent(kind: r.code == 0 ? .system : .error,
                                  text: r.code == 0 ? "Worktree удалено. Ветка \(branch) и вся история задачи остались; напишешь в чат или запустишь агентов — worktree поднимется заново из ветки" : "Не удалось удалить worktree: \(r.out)"))
-            if r.code == 0, task(id)?.worktree == wt { update(id) { $0.worktree = "" } }
+            if r.code != 0, task(id)?.worktree.isEmpty == true { update(id) { $0.worktree = wt } }
+            schedule()
         }
     }
 
@@ -1419,6 +1459,7 @@ final class AppStore {
     }
 
     private func start(_ id: Int) {
+        restoreWorktreeIfNeeded(id)   // worktree удалили — сначала поднять (schedule() позовёт снова, когда будет готово)
         guard let i = taskIndex(id), runners[id] == nil, !settingUp.contains(id) else { return }
         if let tpl = template(tasks[i].templateId), tasks[i].stages.count != tpl.stages.count {
             tasks[i].stages = tpl.stages.map { StageState(stageId: $0.id) }
@@ -1438,10 +1479,12 @@ final class AppStore {
     }
 
     func stop(_ id: Int) {
+        stopGen[id, default: 0] += 1   // чаты, которые ещё ждут worktree, не стартуют
         runners[id]?.stop()
         runners[id] = nil
         chats[id]?.close()
         chats[id] = nil
+        streaming[id] = nil            // недописанный ответ флоу не висит на экране
         for (k, s) in threadChats where k.hasPrefix("\(id)#") { s.close(); threadChats[k] = nil; threadStreaming[k] = nil; threadActivity[k] = nil }
         for (k, ss) in councils where k.hasPrefix("\(id)#") { ss.forEach { $0.close() }; councils[k] = nil; threadActivity[k] = nil }
         guard let i = taskIndex(id) else { return }
@@ -1538,7 +1581,7 @@ final class AppStore {
             do {
                 var s = chats[id]
                 var first = false
-                while settingUp.contains(id) { try await Task.sleep(nanoseconds: 300_000_000) }   // ждём worktree, env и пакеты
+                guard await waitForSetup(id) else { activity[id] = nil; if isChat { settleChatStatus(id) }; return }   // ждём worktree, env и пакеты
                 // папку беру после ожидания: worktree создаётся в фоне и до этого момента его может ещё не быть
                 let cwd = task(id).map { $0.worktree.isEmpty ? (project($0.projectId)?.path ?? Paths.home) : $0.worktree } ?? Paths.home
                 if s == nil || s?.engine != engine {
@@ -1734,6 +1777,7 @@ final class AppStore {
         guard box.events.contains(where: wrong) else { return }
         let ids = Set(box.events.filter(wrong).map(\.id))
         box.events.removeAll(where: wrong)
+        stamps[id] = box.events.last { $0.kind != .tool && !Self.isHousekeeping($0) }.map(ActivityStamp.init)
         // в файле убираем только эти строки, остальное — байт в байт; в очереди записи — после уже начатых дописываний
         let url = Paths.events(id)
         Self.io.async {

@@ -65,6 +65,7 @@ struct TaskDetailView: View {
                 }
             }
             .onAppear {
+                shown = Self.feedPage   // в том числе после «загружаю ленту»: onChange(taskId) там не срабатывает
                 store.markSeen(t.id)
                 loadModel(t, thread)
                 restoreView(t)
@@ -888,7 +889,7 @@ struct AgentMessage: View {
                 }
                 if let time { Text(FeedRow.df.string(from: time)).font(.system(size: 10)).foregroundStyle(Palette.faint) }
             }
-            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text)
+            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text, cache: !live)   // идущий ответ меняется 15 раз в секунду — в кэш не кладу
                 .padding(.leading, 32)
                 .padding(tint == nil ? 0 : 10)
                 .background(tint == nil ? Color.clear : Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
@@ -1018,6 +1019,8 @@ struct ActivityRow: View {
 struct MarkdownText: View {
     let text: String
     var size: CGFloat = 14
+    /// false — текст временный (идущий ответ): разбираю без кэша, чтобы не вытеснять из него готовые сообщения.
+    var cache = true
 
     enum Align: Hashable { case leading, center, trailing }
     private enum Block: Hashable { case para(String), heading(String, Int), bullet(String, String), quote(String), code(String),
@@ -1040,7 +1043,7 @@ struct MarkdownText: View {
     private static let inlineCache = TextCache<AttributedString>(limit: 6000)
 
     /// Разбор — один раз на текст: лента перерисовывается часто, а ответы в ней не меняются.
-    private var blocks: [Block] { Self.blockCache.get(text) { parse() } }
+    private var blocks: [Block] { cache ? Self.blockCache.get(text) { parse() } : parse() }
 
     private func parse() -> [Block] {
         var out: [Block] = []
@@ -1095,9 +1098,8 @@ struct MarkdownText: View {
     }
 
     private func inline(_ s: String) -> Text {
-        Text(Self.inlineCache.get(s) {
-            (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
-        })
+        let parse = { (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s) }
+        return Text(cache ? Self.inlineCache.get(s, parse) : parse())
     }
 
     var body: some View {

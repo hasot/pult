@@ -43,6 +43,7 @@ final class FlowRunner {
                 }
                 CaseFile.write(store: store, taskId: taskId)
             } catch {
+                store.streaming[taskId] = nil   // недописанный ответ этапа не висит на экране
                 if stopped { return }
                 store.append(taskId, FeedEvent(kind: .error, stageId: stage.id, text: error.localizedDescription))
                 store.update(taskId) {
