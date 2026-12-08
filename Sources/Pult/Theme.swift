@@ -130,14 +130,61 @@ struct ModelPicker: View {
     @Binding var model: String
     @State private var tick = 0
     var body: some View {
-        let list = ModelCatalog.models(engine)
-        Picker("", selection: $model) {
-            Text(ModelCatalog.label(engine, "")).tag("")
-            ForEach(list, id: \.value) { m in Text(m.name).tag(m.value) }
-            if !model.isEmpty && !list.contains(where: { $0.value == model }) { Text(model).tag(model) }
+        let _ = tick   // список моделей движка обновился — перерисовать подпись
+        LazyPicker(label: ModelCatalog.label(engine, model), selection: $model) {
+            let list = ModelCatalog.models(engine)
+            return [(ModelCatalog.label(engine, ""), "")] + list.map { ($0.name, $0.value) }
+                + (!model.isEmpty && !list.contains(where: { $0.value == model }) ? [(model, model)] : [])
         }
-        .labelsHidden()
-        .id(tick)
         .onReceive(NotificationCenter.default.publisher(for: .modelsChanged)) { _ in tick += 1 }
     }
+}
+
+/// Выпадающий выбор, меню которого собирается только по клику. Picker(.menu) на macOS сразу создаёт NSPopUpButton
+/// со всем меню — в поле ввода задачи их два, и это была заметная часть времени открытия задачи.
+struct LazyPicker<V: Hashable>: View {
+    let label: String
+    @Binding var selection: V
+    let options: () -> [(String, V)]
+
+    init(label: String, selection: Binding<V>, options: @escaping () -> [(String, V)]) {
+        self.label = label; self._selection = selection; self.options = options
+    }
+
+    var body: some View {
+        Button(action: popUp) {
+            HStack(spacing: 5) {
+                Text(label).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.muted)
+            }
+            .font(.system(size: 13))
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func popUp() {
+        let menu = NSMenu()
+        var current: NSMenuItem?
+        for (title, value) in options() {
+            let item = ActionMenuItem(title: title) { selection = value }
+            if value == selection { item.state = .on; current = item }
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: current, at: NSEvent.mouseLocation, in: nil)
+    }
+}
+
+/// Пункт меню с замыканием вместо target/action.
+final class ActionMenuItem: NSMenuItem {
+    private let handler: () -> Void
+    init(title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(fire), keyEquivalent: "")
+        target = self
+    }
+    required init(coder: NSCoder) { fatalError() }
+    @objc private func fire() { handler() }
 }

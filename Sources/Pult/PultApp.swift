@@ -289,7 +289,6 @@ struct Sidebar: View {
     @AppStorage("pult.collapsedProjects") private var collapsedRaw = ""
     @AppStorage(BoardLayout.key) private var boardsRaw = ""
     @AppStorage(LayoutKeys.sidebarHidden) private var sidebarHidden = false
-    @State private var hoveredChat: Int?
     @State private var renaming: Int?
     @State private var renameText = ""
     @State private var confirmArchive: (Int, [String])?
@@ -584,69 +583,15 @@ struct Sidebar: View {
 
     private func lastTouch(_ t: TaskItem) -> Date { max(store.lastActivity(t.id)?.ts ?? t.updatedAt, t.createdAt) }
 
-    private static let rel: RelativeDateTimeFormatter = { let f = RelativeDateTimeFormatter(); f.locale = Locale(identifier: "ru"); f.unitsStyle = .short; return f }()
+    static let rel: RelativeDateTimeFormatter = { let f = RelativeDateTimeFormatter(); f.locale = Locale(identifier: "ru"); f.unitsStyle = .short; return f }()
 
     private func chatRow(_ t: TaskItem) -> some View {
-        let tpl = store.template(t.templateId)
-        let stage = tpl.flatMap { t.currentStage < $0.stages.count ? $0.stages[t.currentStage].name : nil }
-        let state: (String, Color) = {
-            if store.settingUp.contains(t.id) { return ("готовлю worktree…", Palette.muted) }
-            switch t.status {
-            case .waiting, .stuck: return ("ждёт тебя", Palette.waiting)
-            case .running: return (tpl?.stages.isEmpty ?? true ? "отвечает…" : (stage ?? "работает"), Palette.running)
-            case .queue: return ("в очереди", Palette.muted)
-            case .done: return ("готово", Palette.done)
-            case .idle, .backlog: return (Self.rel.localizedString(for: lastTouch(t), relativeTo: Date()), Palette.faint)
-            }
-        }()
-        let selected = openTask == t.id
-        return Button { openTask = t.id; store.markSeen(t.id) } label: {
-            HStack(spacing: 7) {
-                Circle().fill(state.1).frame(width: 6, height: 6)
-                VStack(alignment: .leading, spacing: 0) {
-                    (Text(t.linear.map { $0.identifier + " " } ?? "").foregroundColor(Color(hex: 0x8B93F8))
-                     + Text(t.linear.flatMap { l in t.customTitle == true || !t.title.hasPrefix(l.identifier + " ") ? nil : String(t.title.dropFirst(l.identifier.count + 1)) } ?? t.title))
-                        .font(.system(size: 12, weight: selected || store.isUnread(t) ? .semibold : .regular))
-                        .foregroundStyle(t.status == .done ? Palette.muted : Palette.text).lineLimit(1)
-                    HStack(spacing: 4) {
-                        if let tpl, !tpl.stages.isEmpty { Text(tpl.name).font(.system(size: 10)).foregroundStyle(Palette.faint) }
-                        if let n = t.threads?.filter(\.isOpen).count, n > 0 { Text("\(n + 1) \(n + 1 < 5 ? "чата" : "чатов")").font(.system(size: 10)).foregroundStyle(Palette.faint) }
-                        Text(state.0).font(.system(size: 10)).foregroundStyle(state.1).lineLimit(1)
-                        if let pr = t.reviewPR ?? t.pr ?? t.morePRs?.first {   // есть PR — видно, открыт он, смёржен или закрыт
-                            Text("PR #\(pr.number) \(pr.shortStatus)").font(.system(size: 10))
-                                .foregroundStyle(pr.state == "OPEN" && pr.checksFail > 0 ? Palette.danger : pr.color).lineLimit(1)
-                        }
-                    }
-                }
-                Spacer(minLength: 0)
-                if hoveredChat == t.id {
-                    Button {
-                        store.archiveAsking(t.id, ask: { confirmArchive = (t.id, $0) }, done: { if openTask == t.id { openTask = nil } })
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18)
-                            .background(Color(hex: 0x3A3F47), in: RoundedRectangle(cornerRadius: 4))
-                    }.buttonStyle(.plain).foregroundStyle(Palette.text)
-                    .help("Закрыть задачу: удалить worktree, остановить модели и сервер. История, ветка и PR останутся — задача будет в «Истории»")
-                } else {
-                    TaskBadges(task: t, compact: true)
-                    if !store.agents(for: t.id).isEmpty { Image(systemName: "bolt.fill").font(.system(size: 9)).foregroundStyle(Palette.running) }
-                    if store.isUnread(t) { Circle().fill(Palette.running).frame(width: 6, height: 6) }
-                }
-            }
-            .padding(.leading, 34).padding(.trailing, 8).padding(.vertical, 4)
-            .background(selected ? Color(hex: 0x2A3040) : (hoveredChat == t.id ? Color(hex: 0x22262C) : .clear), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain)
-        .onHover { hoveredChat = $0 ? t.id : (hoveredChat == t.id ? nil : hoveredChat) }
-        .contextMenu {
-            Button("Переименовать…") { renameText = t.title; renaming = t.id }
-            Button("Закрыть все чаты задачи (отчёты останутся)") {
-                if !store.closeAllChats(t.id) { closedChatsNote = store.chatBusy(t.id) ? "Агент сейчас работает — дождись или останови" : "Открытых чатов нет" }
-            }
-            Button("Закрыть задачу (удалить worktree, оставить историю)") {
-                store.archiveAsking(t.id, ask: { confirmArchive = (t.id, $0) }, done: { if openTask == t.id { openTask = nil } })
-            }
-        }
+        ChatRow(task: t, selected: openTask == t.id,
+                open: { openTask = t.id; store.markSeen(t.id) },
+                archive: { store.archiveAsking(t.id, ask: { confirmArchive = (t.id, $0) }, done: { if openTask == t.id { openTask = nil } }) },
+                rename: { renameText = t.title; renaming = t.id },
+                note: { closedChatsNote = $0 })
+            .equatable()
     }
 
 
@@ -767,6 +712,83 @@ struct Sidebar: View {
         panel.prompt = "Добавить"
         panel.directoryURL = URL(fileURLWithPath: Paths.home + "/projects")
         if panel.runModal() == .OK, let u = panel.url { store.addProject(path: u.path) }
+    }
+}
+
+/// Строка чата в сайдбаре. Отдельная вью со своим наведением: раньше наведение было состоянием всего сайдбара,
+/// и каждое движение мыши по списку перерисовывало его целиком. Equatable — при выборе другой задачи
+/// пересчитываются только две строки, у которых сменилось выделение.
+struct ChatRow: View, Equatable {
+    @Environment(AppStore.self) var store
+    let task: TaskItem
+    let selected: Bool
+    let open: () -> Void
+    let archive: () -> Void
+    let rename: () -> Void
+    let note: (String) -> Void
+    @State private var hover = false
+
+    nonisolated static func == (a: ChatRow, b: ChatRow) -> Bool { a.task == b.task && a.selected == b.selected }
+
+    private func lastTouch(_ t: TaskItem) -> Date { max(store.lastActivity(t.id)?.ts ?? t.updatedAt, t.createdAt) }
+
+    var body: some View {
+        let t = task
+        let tpl = store.template(t.templateId)
+        let stage = tpl.flatMap { t.currentStage < $0.stages.count ? $0.stages[t.currentStage].name : nil }
+        let state: (String, Color) = {
+            if store.settingUp.contains(t.id) { return ("готовлю worktree…", Palette.muted) }
+            switch t.status {
+            case .waiting, .stuck: return ("ждёт тебя", Palette.waiting)
+            case .running: return (tpl?.stages.isEmpty ?? true ? "отвечает…" : (stage ?? "работает"), Palette.running)
+            case .queue: return ("в очереди", Palette.muted)
+            case .done: return ("готово", Palette.done)
+            case .idle, .backlog: return (Sidebar.rel.localizedString(for: lastTouch(t), relativeTo: Date()), Palette.faint)
+            }
+        }()
+        return Button(action: open) {
+            HStack(spacing: 7) {
+                Circle().fill(state.1).frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 0) {
+                    (Text(t.linear.map { $0.identifier + " " } ?? "").foregroundColor(Color(hex: 0x8B93F8))
+                     + Text(t.linear.flatMap { l in t.customTitle == true || !t.title.hasPrefix(l.identifier + " ") ? nil : String(t.title.dropFirst(l.identifier.count + 1)) } ?? t.title))
+                        .font(.system(size: 12, weight: selected || store.isUnread(t) ? .semibold : .regular))
+                        .foregroundStyle(t.status == .done ? Palette.muted : Palette.text).lineLimit(1)
+                    HStack(spacing: 4) {
+                        if let tpl, !tpl.stages.isEmpty { Text(tpl.name).font(.system(size: 10)).foregroundStyle(Palette.faint) }
+                        if let n = t.threads?.filter(\.isOpen).count, n > 0 { Text("\(n + 1) \(n + 1 < 5 ? "чата" : "чатов")").font(.system(size: 10)).foregroundStyle(Palette.faint) }
+                        Text(state.0).font(.system(size: 10)).foregroundStyle(state.1).lineLimit(1)
+                        if let pr = t.reviewPR ?? t.pr ?? t.morePRs?.first {   // есть PR — видно, открыт он, смёржен или закрыт
+                            Text("PR #\(pr.number) \(pr.shortStatus)").font(.system(size: 10))
+                                .foregroundStyle(pr.state == "OPEN" && pr.checksFail > 0 ? Palette.danger : pr.color).lineLimit(1)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+                if hover {
+                    Button(action: archive) {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18)
+                            .background(Color(hex: 0x3A3F47), in: RoundedRectangle(cornerRadius: 4))
+                    }.buttonStyle(.plain).foregroundStyle(Palette.text)
+                    .help("Закрыть задачу: удалить worktree, остановить модели и сервер. История, ветка и PR останутся — задача будет в «Истории»")
+                } else {
+                    TaskBadges(task: t, compact: true)
+                    if !store.agents(for: t.id).isEmpty { Image(systemName: "bolt.fill").font(.system(size: 9)).foregroundStyle(Palette.running) }
+                    if store.isUnread(t) { Circle().fill(Palette.running).frame(width: 6, height: 6) }
+                }
+            }
+            .padding(.leading, 34).padding(.trailing, 8).padding(.vertical, 4)
+            .background(selected ? Color(hex: 0x2A3040) : (hover ? Color(hex: 0x22262C) : .clear), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .contextMenu {
+            Button("Переименовать…", action: rename)
+            Button("Закрыть все чаты задачи (отчёты останутся)") {
+                if !store.closeAllChats(t.id) { note(store.chatBusy(t.id) ? "Агент сейчас работает — дождись или останови" : "Открытых чатов нет") }
+            }
+            Button("Закрыть задачу (удалить worktree, оставить историю)", action: archive)
+        }
     }
 }
 

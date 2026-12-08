@@ -681,8 +681,8 @@ struct TaskDetailView: View {
                         Image(systemName: "paperclip").font(.system(size: 13)).frame(width: 24, height: 24).contentShape(Rectangle())
                     }.buttonStyle(.plain).foregroundStyle(Palette.muted).help("Прикрепить картинку (или ⌘V скрин, или перетащи файл)")
                     if !answering {
-                        Picker("", selection: $chatEngine) { ForEach(Engine.allCases) { Text($0.title).tag($0) } }
-                            .labelsHidden().pickerStyle(.menu).fixedSize()
+                        LazyPicker(label: chatEngine.title, selection: $chatEngine) { Engine.allCases.map { ($0.title, $0) } }
+                            .fixedSize()
                             .onChange(of: chatEngine) { _, e in if !ModelCatalog.models(e).contains(where: { $0.value == chatModel }) { chatModel = "" } }
                         ModelPicker(engine: chatEngine, model: $chatModel).fixedSize()
                         councilToggle(t)
