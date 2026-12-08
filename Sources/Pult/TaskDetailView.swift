@@ -1049,13 +1049,13 @@ struct MarkdownText: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in
                 switch b {
                 case .para(let s):
-                    inline(s).font(.system(size: size)).lineSpacing(3)
+                    inline(s).font(.system(size: size)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                 case .heading(let s, let level):
                     inline(s).font(.system(size: level <= 2 ? size + 2 : size, weight: .semibold)).padding(.top, 4)
                 case .bullet(let mark, let s):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(mark).font(.system(size: size)).foregroundStyle(Palette.muted).frame(minWidth: 14, alignment: .trailing)
-                        inline(s).font(.system(size: size)).lineSpacing(3)
+                        inline(s).font(.system(size: size)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                     }
                 case .quote(let s):
                     inline(s).font(.system(size: size - 1)).foregroundStyle(Palette.muted)

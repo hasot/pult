@@ -110,7 +110,7 @@ extension AppStore {
         case "retro":
             guard !retroRunning else { record(id, ScheduleRun(at: now, ok: false, text: "Ретро уже собирается")); return }
             Task { @MainActor in
-                let r = await runRetro()
+                let r = await runRetro(project: s.projectId)   // с проектом — ретро этого проекта
                 record(id, ScheduleRun(at: now, ok: r.ok, text: r.text))
             }
         default:
@@ -166,6 +166,10 @@ extension AppStore {
             s.body = o["body"] as? String ?? ""
             s.templateId = o["template"] as? String
             s.engine = o["engine"] as? String
+            if kind == "retro", let pname = o["project"] as? String {
+                guard let p = projects.first(where: { $0.name == pname || $0.path == pname }) else { return "ERR: проект «\(pname)» не найден" }
+                s.projectId = p.id
+            }
             if kind == "task" {
                 let pname = o["project"] as? String ?? ""
                 guard let p = projects.first(where: { $0.name == pname || $0.path == pname }) else { return "ERR: проект «\(pname)» не найден" }

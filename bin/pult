@@ -22,7 +22,7 @@
                     [--days "пн,ср,пт"|будни|"каждый день"|mon,wed|weekdays|daily] [--time 09:00] [--every-hours 6] [--body "задание"]
   pult schedule add --title "Ретро недели" --kind retro --days пт --time 18:00
   pult schedule run|pause|resume|remove <id|название>
-  pult retro [--from 2026-11-01] [--to 2026-12-08]
+  pult retro [--from 2026-11-01] [--to 2026-12-08] [--project <имя>]   # без --project — общее ретро
                                              — собрать ретро сейчас; по умолчанию — с конца прошлого ретро до сегодня
 """
 import argparse, glob, json, os, subprocess, sys, time, uuid
@@ -244,7 +244,7 @@ x.add_argument("--project"); x.add_argument("--template"); x.add_argument("--eng
 x.add_argument("--days"); x.add_argument("--time"); x.add_argument("--every-hours", type=int); x.add_argument("--body")
 for n in ("run", "pause", "resume", "remove"):
     sc.add_parser(n).add_argument("id")
-x = sub.add_parser("retro"); x.add_argument("--from", dest="from_"); x.add_argument("--to")
+x = sub.add_parser("retro"); x.add_argument("--from", dest="from_"); x.add_argument("--to"); x.add_argument("--project")
 a = p.parse_args()
 if a.obj == "schedule":
     job = {"action": "schedule-" + a.cmd}
@@ -258,6 +258,7 @@ elif a.obj == "retro":
     job = {"action": "retro-run"}
     if a.from_: job["from"] = a.from_
     if a.to: job["to"] = a.to
+    if a.project: job["project"] = a.project
     send(job)
 elif a.obj == "project": project(a)
 elif a.obj == "config": config(a)

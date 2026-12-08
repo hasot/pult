@@ -18,6 +18,23 @@ struct PultApp: App {
                 s.close(); exit(0)
             }
         }
+        if CommandLine.arguments.contains("--render-retro") {   // картинка ретро без окна (PULT_SUPPORT=копия, PULT_RETRO=имя файла без .md, PULT_OUT)
+            Task { @MainActor in
+                let st = AppStore()
+                let env = ProcessInfo.processInfo.environment
+                let docs = st.retroDocs()
+                guard let out = env["PULT_OUT"], let d = docs.first(where: { $0.file == env["PULT_RETRO"] }) ?? docs.first,
+                      let text = try? String(contentsOfFile: d.path, encoding: .utf8) else { print("PULT_RETRO/PULT_OUT?"); exit(1) }
+                let v = RetroDocView(doc: d, text: text, data: st.loadRetroData(d))
+                    .padding(24).frame(width: 1100).background(Palette.bg).environmentObject(st).environment(\.colorScheme, .dark)
+                let r = ImageRenderer(content: v)
+                r.scale = 1.5
+                if let img = r.nsImage, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: out)); print("ok", out)
+                } else { print("render failed") }
+                exit(0)
+            }
+        }
         if CommandLine.arguments.contains("--render-scores") {   // картинка панелей оценок без окна (PULT_SUPPORT=копия, PULT_TASK, PULT_OUT)
             Task { @MainActor in
                 let st = AppStore()
@@ -87,7 +104,14 @@ struct PultApp: App {
                     }
                     print(st.retroStats(rt, from: from, to: to).prefix(900)); exit(0)
                 }
-                let r = await st.runRetro(from: pFrom, to: pTo)
+                let pid = env["PULT_PROJECT"].flatMap { n in st.projects.first { $0.name == n }?.id }
+                if env["PULT_PROMPT_ONLY"] != nil {   // промпт разбора без модели — проверить, что в него попадает
+                    let rt2 = st.retroTasks(from: from, to: to, project: pid)
+                    let data = st.retroData(rt2, from: from, to: to, prev: nil)
+                    print(st.retroPrompt(rt2, stats: st.retroStats(rt2, from: from, to: to, project: pid), from: from, to: to, prev: nil,
+                                         scope: pid.flatMap(st.project), data: data)); exit(0)
+                }
+                let r = await st.runRetro(from: pFrom, to: pTo, project: pid)
                 print(r.ok, r.text, AppStore.retroDir.path)
                 exit(0)
             }

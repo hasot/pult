@@ -60,8 +60,12 @@ To update, replace Pult.app with the one from a newer DMG. Your data stays in `~
 - **Retro.** Every Friday (or on demand, for any dates) Pult counts the period since the previous retro without a model:
   tasks, merged PRs, errors, how often you had to step in, usage, model scores, review outcomes, and how all of that
   changed since the previous retro. A model then checks each "what to change" item from the previous retro (done or
-  not, with evidence), and writes what went well, what went badly, how each model did and what to change next.
-  It shows up in Pult and in Obsidian.
+  not, with evidence), checks progress against your goals (notes tagged `цель` in `<vault>/goals`), and writes a
+  section per project, the topics the time went to, how you talk to agents (where they misread you), the topics you
+  were tagged on in Slack, how each model did, broken processes with a fix for each, and what to change next.
+  Pult shows it as metric cards with change since last time, charts (activity by day, projects, your hours,
+  work vs own projects, Slack tags, models) and one card per section; Obsidian gets the note with mermaid charts.
+  A retro can cover everything or a single project (`pult retro --project <name>`, a scheduled retro with a project).
 - **Overview screens.** Process tree per agent with CPU/RAM, plugins and skills map, launchd services,
   Linear board (read-only), usage per model.
 - **AI-driven setup.** On first launch Pult checks what is installed and installs the ACP adapters. Then

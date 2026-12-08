@@ -431,7 +431,7 @@ final class AppStore: ObservableObject {
         schedule()
     }
     private var judgeTimer: Timer?
-    nonisolated static let isTestRun = CommandLine.arguments.contains { $0.hasSuffix("-test") || $0 == "--render-scores" }
+    nonisolated static let isTestRun = CommandLine.arguments.contains { $0.hasSuffix("-test") || $0.hasPrefix("--render-") }
 
     // MARK: - Самообновление: бинарник пересобрали — перезапуститься, как только никто не работает
 
@@ -1548,10 +1548,13 @@ final class AppStore: ObservableObject {
                     let from = (o["from"] as? String).flatMap(d.date(from:))
                     // --to 2026-12-08 — включая этот день
                     let to = (o["to"] as? String).flatMap(d.date(from:)).map { $0.addingTimeInterval(86400) }
-                    let start = from ?? defaultRetroStart(to: to ?? Date())
-                    r = retroRunning ? "ERR: ретро уже собирается"
-                        : "OK: собираю ретро за \(Self.periodText(start, min(to ?? Date(), Date()))) — появится на экране «Ретро недели» и в Обсидиане"
-                    if !retroRunning { Task { @MainActor in await self.runRetro(from: from, to: to) } }
+                    let pname = o["project"] as? String ?? ""
+                    let scope = projects.first { $0.name == pname || $0.path == pname }
+                    let start = from ?? defaultRetroStart(to: to ?? Date(), project: scope?.name)
+                    r = !pname.isEmpty && scope == nil ? "ERR: проект «\(pname)» не найден"
+                        : retroRunning ? "ERR: ретро уже собирается"
+                        : "OK: собираю ретро\(scope.map { " проекта \($0.name)" } ?? "") за \(Self.periodText(start, min(to ?? Date(), Date()))) — появится на экране «Ретро» и в Обсидиане"
+                    if r.hasPrefix("OK") { Task { @MainActor in await self.runRetro(from: from, to: to, project: scope?.id) } }
                 } else {
                     r = scheduleCommand(action, o)
                 }

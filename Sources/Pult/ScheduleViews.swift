@@ -107,7 +107,10 @@ struct SchedulesView: View {
     }
 
     private func subtitle(_ s: PultSchedule) -> String {
-        if s.kind == "retro" { return "Цифры недели без модели + разбор моделью: что хорошо, что плохо, что поменять. Экран «Ретро» и Обсидиан." }
+        if s.kind == "retro" {
+            if let p = s.projectId.flatMap(store.project) { return "Ретро проекта «\(p.name)»: сделано, что мешало, что дальше. Экран «Ретро» и Обсидиан." }
+            return "Общее ретро: цель, проекты, твоё общение, теги в Slack, модели, кривые процессы. Экран «Ретро» и Обсидиан."
+        }
         let p = s.projectId.flatMap(store.project)?.name ?? "проект не найден"
         let tpl = store.template(s.templateId ?? "chat")
         let how = (tpl?.stages.isEmpty ?? true) ? "чат · \(Engine(rawValue: s.engine ?? "claude")?.title ?? "Claude Code")" : "флоу «\(tpl?.name ?? "")»"
@@ -185,6 +188,12 @@ struct ScheduleEditor: View {
                     Text("Задачу в проекте").tag("task")
                     Text("Ретро недели").tag("retro")
                 }
+                if schedule.kind == "retro" {
+                    Picker("Охват", selection: $schedule.projectId) {
+                        Text("Общее — все проекты и цель").tag(UUID?.none)
+                        ForEach(store.projects) { p in Text("Только «\(p.name)»").tag(UUID?.some(p.id)) }
+                    }
+                }
                 if schedule.kind == "task" {
                     Picker("Проект", selection: $schedule.projectId) {
                         ForEach(store.projects) { p in Text(p.name).tag(UUID?.some(p.id)) }
@@ -253,95 +262,3 @@ struct ScheduleEditor: View {
     }
 }
 
-/// Экран «Ретро недели»: список ретро и сам разбор; собрать сейчас — по умолчанию с конца прошлого ретро до сегодня,
-/// или за выбранные даты (если ретро долго не делали).
-struct RetroView: View {
-    @EnvironmentObject var store: AppStore
-    @State private var selected: String?
-    @State private var pickPeriod = false
-    @State private var from = Date()
-    @State private var to = Date()
-    @State private var custom = false
-
-    var body: some View {
-        let _ = store.retroVersion
-        let docs = store.retroDocs()
-        let cur = docs.first { $0.id == selected } ?? docs.first
-        let start = custom ? from : store.defaultRetroStart()
-        let end = custom ? min(Calendar.current.startOfDay(for: to).addingTimeInterval(86400), Date()) : Date()
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text("Ретро").font(.system(size: 17, weight: .semibold))
-                Text("что получилось, что нет и что поменять").font(.system(size: 12)).foregroundStyle(Palette.muted)
-                Spacer()
-                if store.retroRunning {
-                    ProgressView().controlSize(.small)
-                    Text("Собираю: цифры готовы, модель пишет разбор…").font(.system(size: 11)).foregroundStyle(Palette.muted)
-                } else {
-                    Button {
-                        if !custom { from = store.defaultRetroStart(); to = Date() }
-                        pickPeriod.toggle()
-                    } label: {
-                        Label("\(AppStore.periodText(start, end))\(custom ? "" : (store.previousRetro(before: Date()) != nil ? " · с прошлого ретро" : " · 7 дней"))", systemImage: "calendar")
-                    }
-                    .popover(isPresented: $pickPeriod, arrowEdge: .bottom) { periodPicker }
-                    Button("Собрать ретро") { Task { await store.runRetro(from: start, to: end) } }
-                        .keyboardShortcut(.defaultAction)
-                }
-            }.padding(.horizontal, 24).frame(height: 56)
-            Divider().overlay(Palette.border)
-            if docs.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Ретро ещё не собиралось.").font(.system(size: 14, weight: .medium))
-                    Text("Оно собирается само по расписанию (по умолчанию — по пятницам в 18:00, экран «Расписание») или кнопкой справа сверху. Период — от прошлого ретро до сегодня, даты можно выбрать. Пульт считает цифры сам, сравнивает с прошлым ретро, а модель пишет разбор и проверяет, что стало с прошлыми «что поменять». Итог — здесь и заметкой в Обсидиане, в папке «Ретро».")
-                        .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-                }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            } else {
-                HStack(spacing: 0) {
-                    List(docs, selection: Binding(get: { cur?.id }, set: { selected = $0 })) { d in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(d.title).font(.system(size: 12.5, weight: .medium))
-                            Text(d.file).font(.system(size: 10.5)).foregroundStyle(Palette.faint)
-                        }.tag(d.id)
-                    }
-                    .listStyle(.sidebar).frame(width: 180)
-                    Divider().overlay(Palette.border)
-                    ScrollView {
-                        if let cur, let text = try? String(contentsOfFile: cur.path, encoding: .utf8) {
-                            MarkdownText(text: Self.body(text)).padding(24).frame(maxWidth: 1000, alignment: .leading)
-                        }
-                    }.frame(maxWidth: .infinity)
-                }
-            }
-        }.background(Palette.bg)
-    }
-
-    private var periodPicker: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Период ретро").font(.system(size: 13, weight: .semibold))
-            HStack(spacing: 6) {
-                Button("С прошлого ретро") { custom = false; pickPeriod = false }
-                Button("7 дней") { set(7) }
-                Button("14 дней") { set(14) }
-                Button("30 дней") { set(30) }
-            }.controlSize(.small)
-            DatePicker("С", selection: Binding(get: { from }, set: { from = $0; custom = true }), in: ...Date(), displayedComponents: .date)
-            DatePicker("По", selection: Binding(get: { to }, set: { to = $0; custom = true }), in: from...Date(), displayedComponents: .date)
-            Text("«По» — включая этот день. Прошлое ретро для сравнения — последнее, закончившееся до конца периода.")
-                .font(.system(size: 11)).foregroundStyle(Palette.faint).fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(16).frame(width: 320)
-    }
-
-    private func set(_ days: Int) {
-        to = Date()
-        from = Calendar.current.startOfDay(for: Date().addingTimeInterval(-Double(days - 1) * 86400))
-        custom = true
-    }
-
-    /// Без YAML-шапки заметки.
-    static func body(_ md: String) -> String {
-        guard md.hasPrefix("---"), let r = md.range(of: "\n---", range: md.index(md.startIndex, offsetBy: 3)..<md.endIndex) else { return md }
-        return String(md[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}

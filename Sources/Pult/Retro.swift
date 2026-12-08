@@ -1,6 +1,8 @@
 import Foundation
 
-/// Ретро. Период по умолчанию — от конца прошлого ретро до сейчас (прошлого нет — 7 дней); можно задать даты.
+/// Ретро — общее или одного проекта. Период по умолчанию — от конца прошлого ретро того же охвата до сейчас
+/// (прошлого нет — 7 дней); можно задать даты. Модель сверяет сделанное с целями из волта (`goals/`), разбирает
+/// проекты, твоё общение с агентами, темы тегов в Slack и кривые процессы; графики — по `retro/<дата>.json`.
 /// Цифры Пульт считает сам, без модели: задачи, PR, ошибки, вмешательства, расход, оценки моделей — и сравнивает
 /// с периодом прошлого ретро. Поверх цифр модель (Claude, не смог — Codex; только чтение) пишет разбор и проверяет,
 /// что стало с пунктами «Что поменять» из прошлого ретро. Итог — `retro/<дата конца>.md` и заметка в Обсидиане.
@@ -11,13 +13,15 @@ struct RetroDoc: Identifiable, Hashable {
     let from: Date?
     let to: Date?
     let modified: Date
+    /// Ретро одного проекта — его имя; nil — общее ретро.
+    var project: String? = nil
 
     var end: Date { to ?? modified }
 
     /// «1 — 8 декабря».
     var title: String {
         guard let from, let to else { return file }
-        return AppStore.periodText(from, to)
+        return AppStore.periodText(from, to) + (project.map { " · \($0)" } ?? "")
     }
 }
 
@@ -54,26 +58,31 @@ extension AppStore {
         return files.filter { $0.hasSuffix(".md") }.map { f in
             let p = dir + "/" + f
             let m = (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date ?? .distantPast
-            var from: Date?, to: Date?
-            // период — из шапки заметки: `period: <iso> — <iso>`
-            if let head = try? String(contentsOfFile: p, encoding: .utf8).prefix(600),
-               let line = head.split(separator: "\n").first(where: { $0.hasPrefix("period:") }) {
-                let parts = line.dropFirst("period:".count).components(separatedBy: " — ").map { $0.trimmingCharacters(in: .whitespaces) }
-                if parts.count == 2 { from = iso.date(from: parts[0]); to = iso.date(from: parts[1]) }
+            var from: Date?, to: Date?, project: String?
+            // период и проект — из шапки заметки: `period: <iso> — <iso>`, `project: <имя>`
+            if let head = try? String(contentsOfFile: p, encoding: .utf8).prefix(800) {
+                let lines = head.split(separator: "\n")
+                if let line = lines.first(where: { $0.hasPrefix("period:") }) {
+                    let parts = line.dropFirst("period:".count).components(separatedBy: " — ").map { $0.trimmingCharacters(in: .whitespaces) }
+                    if parts.count == 2 { from = iso.date(from: parts[0]); to = iso.date(from: parts[1]) }
+                }
+                if let line = lines.first(where: { $0.hasPrefix("project:") }) {
+                    project = line.dropFirst("project:".count).trimmingCharacters(in: .whitespaces)
+                }
             }
-            return RetroDoc(file: String(f.dropLast(3)), path: p, from: from, to: to, modified: m)
+            return RetroDoc(file: String(f.dropLast(3)), path: p, from: from, to: to, modified: m, project: project)
         }.sorted { $0.end > $1.end }
     }
 
     /// Прошлое ретро для периода, кончающегося в `to`: последнее, закончившееся раньше чем за сутки до `to`
     /// (пересборка сегодняшнего ретро не считает прошлым его же).
-    func previousRetro(before to: Date) -> RetroDoc? {
-        retroDocs().first { $0.end < to.addingTimeInterval(-86400) }
+    func previousRetro(before to: Date, project: String? = nil) -> RetroDoc? {
+        retroDocs().first { $0.project == project && $0.end < to.addingTimeInterval(-86400) }
     }
 
-    /// Начало периода по умолчанию: конец прошлого ретро, иначе 7 дней назад.
-    func defaultRetroStart(to: Date = Date()) -> Date {
-        previousRetro(before: to)?.end ?? to.addingTimeInterval(-7 * 86400)
+    /// Начало периода по умолчанию: конец прошлого ретро (того же проекта или общего), иначе 7 дней назад.
+    func defaultRetroStart(to: Date = Date(), project: String? = nil) -> Date {
+        previousRetro(before: to, project: project)?.end ?? to.addingTimeInterval(-7 * 86400)
     }
 
     // MARK: - Цифры
@@ -88,8 +97,8 @@ extension AppStore {
     }
 
     /// Задачи, в которых что-то происходило за период, — с событиями этого периода.
-    func retroTasks(from: Date, to: Date) -> [RetroTask] {
-        tasks.filter { $0.updatedAt >= from || $0.createdAt >= from || ($0.scores ?? []).contains { $0.ts >= from } }
+    func retroTasks(from: Date, to: Date, project pid: UUID? = nil) -> [RetroTask] {
+        tasks.filter { pid == nil || $0.projectId == pid }.filter { $0.updatedAt >= from || $0.createdAt >= from || ($0.scores ?? []).contains { $0.ts >= from } }
             .compactMap { t in
                 guard t.createdAt < to else { return nil }
                 let ev = feed(t.id).filter { $0.ts >= from && $0.ts < to }
@@ -106,25 +115,27 @@ extension AppStore {
         return feed(t.id).last { $0.kind == .system && $0.text.hasPrefix("PR ") && $0.text.contains("смёржен") }?.ts
     }
 
-    private func retroFilter(from: Date, to: Date) -> RatingFilter {
+    func retroFilter(from: Date, to: Date, project pid: UUID? = nil) -> RatingFilter {
         var f = RatingFilter()
+        f.project = pid
         f.days = 0
         f.from = from
         f.until = to
         return f
     }
 
-    func retroMetrics(from: Date, to: Date) -> RetroMetrics {
-        let rt = retroTasks(from: from, to: to)
+    func retroMetrics(from: Date, to: Date, project pid: UUID? = nil) -> RetroMetrics {
+        let rt = retroTasks(from: from, to: to, project: pid)
         var m = RetroMetrics()
         m.days = max(1, to.timeIntervalSince(from) / 86400)
         m.active = rt.count
-        m.created = tasks.filter { $0.createdAt >= from && $0.createdAt < to }.count
+        let scoped = tasks.filter { pid == nil || $0.projectId == pid }
+        m.created = scoped.filter { $0.createdAt >= from && $0.createdAt < to }.count
         m.done = rt.filter { $0.task.status == .done }.count
-        m.merged = tasks.filter { t in mergedAt(t).map { $0 >= from && $0 < to } ?? false }.count
+        m.merged = scoped.filter { t in mergedAt(t).map { $0 >= from && $0 < to } ?? false }.count
         m.human = rt.map(\.human).reduce(0, +)
         m.errors = rt.map(\.errors.count).reduce(0, +)
-        let f = retroFilter(from: from, to: to)
+        let f = retroFilter(from: from, to: to, project: pid)
         let steps = ratedSteps(f)
         if !steps.isEmpty { m.judgeAvg = steps.map(\.value).reduce(0, +) / Double(steps.count); m.judgeN = steps.count }
         let outs = outcomeRows(f)
@@ -159,11 +170,11 @@ extension AppStore {
     }
 
     /// Цифры периода — Markdown-таблицами. Без модели.
-    func retroStats(_ rt: [RetroTask], from: Date, to: Date) -> String {
+    func retroStats(_ rt: [RetroTask], from: Date, to: Date, project pid: UUID? = nil) -> String {
         func f1(_ v: Double) -> String { String(format: "%.1f", v) }
         func cell(_ s: String) -> String { s.replacingOccurrences(of: "|", with: "/").replacingOccurrences(of: "\n", with: " ") }
         func tok(_ n: Int) -> String { n >= 1_000_000 ? f1(Double(n) / 1_000_000) + " млн" : (n >= 1000 ? "\(n / 1000) тыс" : "\(n)") }
-        let m = retroMetrics(from: from, to: to)
+        let m = retroMetrics(from: from, to: to, project: pid)
         let disputes = rt.flatMap { $0.task.decisions.filter { $0.status == "спор" } }
         var md = "| Показатель | Значение |\n|---|---:|\n"
         md += "| Задач с активностью | \(m.active) |\n"
@@ -183,7 +194,7 @@ extension AppStore {
             if e.kind == .agent || e.kind == .chat { x.steps += 1 }
             byEngine[e.engine] = x
         } }
-        let f = retroFilter(from: from, to: to)
+        let f = retroFilter(from: from, to: to, project: pid)
         let board = leaderboard(ratedSteps(f))
         md += "\n### Модели\n\n| Модель | Ответов | Токенов (с кэшем) | Стоимость по ценам API | Время работы | Оценка судьи |\n|---|---:|---:|---:|---:|---:|\n"
         for (k, v) in byEngine.sorted(by: { $0.value.steps > $1.value.steps }) {
@@ -216,17 +227,41 @@ extension AppStore {
         if body.hasPrefix("---"), let r = body.range(of: "\n---", range: body.index(body.startIndex, offsetBy: 3)..<body.endIndex) {
             body = String(body[r.upperBound...])
         }
-        for cut in ["\n## Цифры периода", "\n## Цифры недели"] {
+        for cut in ["\n## Графики", "\n## Цифры периода", "\n## Цифры недели", "\n## Цифры: прошлое ретро"] {
             if let r = body.range(of: cut) { body = String(body[..<r.lowerBound]) }
         }
         return body.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func retroPrompt(_ rt: [RetroTask], stats: String, from: Date, to: Date, prev: (doc: RetroDoc, text: String, comparison: String)?) -> String {
+    /// Цели из волта: заметки в `<волт>/goals` с тегом «цель» (или status: в работе) — с ними ретро сверяет сделанное.
+    func retroGoals() -> String {
+        guard !Paths.vault.isEmpty else { return "" }
+        let dir = Paths.vault + "/goals"
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        var out = ""
+        for f in files.sorted() where f.hasSuffix(".md") {
+            guard let text = try? String(contentsOfFile: dir + "/" + f, encoding: .utf8) else { continue }
+            let head = text.prefix(400)
+            guard head.contains("цель") || head.contains("status: в работе") else { continue }
+            // свои заголовки заметки — ниже уровнем, чтобы не путались с разделами промпта
+            let body = text.prefix(6000).replacingOccurrences(of: "\n## ", with: "\n#### ").replacingOccurrences(of: "\n# ", with: "\n#### ")
+            out += "\n### \(f.dropLast(3))\n\(body)\n"
+        }
+        return out
+    }
+
+    func retroPrompt(_ rt: [RetroTask], stats: String, from: Date, to: Date,
+                     prev: (doc: RetroDoc, text: String, comparison: String)?, scope: Project?, data: RetroData) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "ru")
+        df.dateFormat = "EE dd.MM HH:mm"
         var brief = ""
         for t in rt.sorted(by: { $0.events.count > $1.events.count }).prefix(40) {
-            var s = "\n### #\(t.task.id) \(t.task.title)\nПроект: \(project(t.task.projectId)?.name ?? "—") · флоу: \(template(t.task.templateId)?.name ?? t.task.templateId) · статус: \(t.task.status.title)"
-            s += " · модели: \(t.engines.joined(separator: ", ")) · твоих сообщений: \(t.human) · ошибок: \(t.errors.count)\n"
+            let p = project(t.task.projectId)
+            var s = "\n### #\(t.task.id) \(t.task.title)\nПроект: \(p?.name ?? "—")\(p?.group.map { " (\($0))" } ?? "") · флоу: \(template(t.task.templateId)?.name ?? t.task.templateId) · статус: \(t.task.status.title)"
+            s += " · модели: \(t.engines.joined(separator: ", ")) · твоих сообщений: \(t.human) · ошибок: \(t.errors.count)"
+            if let r = t.task.request { s += " · пришла из Slack: \(r.kindTitle), \(r.where_), от \(r.author)" }
+            s += "\n"
             if !t.task.body.isEmpty { s += "Задача: \(t.task.body.prefix(300))\n" }
             let report = [t.task.summary, t.task.mainReport ?? ""].first { !$0.isEmpty } ?? ""
             if !report.isEmpty { s += "Итог: \(report.prefix(700))\n" }
@@ -235,10 +270,20 @@ extension AppStore {
             for sc in (t.task.scores ?? []).filter({ $0.ts >= from && $0.ts < to && $0.value < 3.5 }).prefix(3) {
                 s += "Слабый шаг (\(Engine(rawValue: sc.engine)?.title ?? sc.engine), \(String(format: "%.1f", sc.value))): \(sc.why.prefix(200))\n"
             }
-            let asks = t.events.filter { $0.kind == .human }.map { String($0.text.prefix(140)) }.prefix(4)
-            if !asks.isEmpty { s += "Что писал пользователь: " + asks.joined(separator: " / ") + "\n" }
             brief += s
         }
+        // все мои сообщения агентам за период — для разбора общения
+        let mine = rt.flatMap { t in t.events.filter { $0.kind == .human }.map { (t.task, $0) } }.sorted { $0.1.ts < $1.1.ts }
+        // много — берём равномерно по всему периоду, а не только последние дни
+        let step = max(1, Int((Double(mine.count) / 160).rounded(.up)))
+        let mineText = mine.enumerated().filter { $0.offset % step == 0 }.map(\.element).map { t, e in
+            "- \(df.string(from: e.ts)) · #\(t.id) \(project(t.projectId)?.name ?? "—"): \(e.text.replacingOccurrences(of: "\n", with: " ").prefix(220))"
+        }.joined(separator: "\n")
+        let tagsText = data.tags.map { "- \(df.string(from: $0.at)) · \($0.kind) · \($0.where_) · от \($0.author) · #\($0.taskId): \($0.summary)" }.joined(separator: "\n")
+        let activity = data.projects.map { "\($0.name): \($0.n)" }.joined(separator: ", ")
+        let groups = Dictionary(grouping: projects, by: { $0.group ?? "свои" }).map { "\($0.key): \($0.value.map(\.name).joined(separator: ", "))" }.joined(separator: "; ")
+        let goals = retroGoals()
+
         let prevBlock = prev.map { p in
             """
 
@@ -252,63 +297,100 @@ extension AppStore {
         } ?? "\n(Прошлого ретро нет — это первое.)\n"
         let prevSection = prev == nil ? "" : """
         ## Что изменилось с прошлого ретро
-        Сначала по каждому пункту «Что поменять» из прошлого ретро — строкой: ✅ сделано / ⚠️ частично / ❌ не сделано / ❓ не видно по данным,
-        и доказательство из этого периода (#id, цифра). Потом 2–4 строки: что по цифрам стало лучше, что хуже и почему.
+        По каждому пункту «Что поменять» из прошлого ретро — строкой: ✅ сделано / ⚠️ частично / ❌ не сделано / ❓ не видно по данным, и доказательство (#id, цифра).
+
+        """
+        let goalSection = goals.isEmpty ? "" : """
+        ## Цель
+        Движение к цели из заметки: что из сделанного за период реально двигает к ней (цифры, этапы), что нет.
+        Сколько твоего внимания ушло на работу и сколько на свои проекты цели (по сообщениям агентам и задачам).
+        Нарушения правил цели, если есть (например, новый продукт вне списка). Что сделать на следующей неделе для цели — 1–3 шага.
+
+        """
+        let projectSection = scope != nil ? "" : """
+        ## По проектам
+        По каждому проекту с активностью — подзаголовок `### <имя проекта>` и 3–4 пункта: **Сделано**, **Мешало**, **Дальше**
+        (и для проектов цели — **К цели**: на что это повлияло). Работу и свои проекты не смешивай.
+
+        """
+        let tagSection = data.tags.isEmpty ? "" : """
+        ## Теги в Slack
+        Темы, по которым тебя дёргали (сгруппируй), кто и где чаще всего; что из этого повторяется и можно отдать агентам
+        или закрыть один раз (инструкцией, правилом, автоматикой). Содержание переписки не пересказывай — только темы.
 
         """
         return """
         Ты ведёшь ретро разработчика, который работает с ИИ-агентами через Пульт (Claude Code, Codex, Gemini).
-        Период: \(Self.periodText(from, to)) (\(Int((to.timeIntervalSince(from) / 86400).rounded())) дн.). Ниже цифры периода (их посчитал Пульт, они точные),
-        краткое дело каждой задачи и прошлое ретро. Твоя задача — честный разбор, который поможет дальше работать лучше.
+        \(scope.map { "Это ретро одного проекта — «\($0.name)». Смотри только на него." } ?? "Это общее ретро: вся работа и все проекты.")
+        Период: \(Self.periodText(from, to)) (\(Int((to.timeIntervalSince(from) / 86400).rounded())) дн.). Ниже цифры (их посчитал Пульт, они точные),
+        краткое дело каждой задачи, все сообщения пользователя агентам, теги в Slack, его цели и прошлое ретро.
+        Задача — честный разбор, который поможет дальше работать лучше. Графики Пульт нарисует сам — ты пишешь текст.
 
         ## Цифры периода
         \(stats)
         \(prevBlock)
+        ## Проекты и папки
+        \(groups)
+        Сообщений агентам по проектам: \(activity.isEmpty ? "—" : activity)
+        \(goals.isEmpty ? "" : "\n## Цели пользователя (из Обсидиана)\n\(goals)\n")
         ## Задачи периода
         \(brief.prefix(40000))
 
+        ## Сообщения пользователя агентам (как он ставит задачи и поправляет)
+        \(mineText.isEmpty ? "(нет)" : String(mineText.prefix(30000)))
+        \(tagsText.isEmpty ? "" : "\n## Теги в Slack за период (тип · канал · от кого · суть)\n\(tagsText.prefix(8000))\n")
         ---
         Правила:
-        - Опирайся на цифры и дела задач, ссылайся на задачи как #id. Не выдумывай того, чего нет в данных; не хватает — так и скажи.
-        - Ищи закономерности, а не пересказ: где агенты буксовали, где пользователь вмешивался чаще всего и почему,
-          какие флоу и модели окупились, что повторялось. Что повторяется с прошлого ретро — отметь отдельно.
+        - Опирайся на данные, ссылайся на задачи как #id. Не выдумывай; не хватает данных — так и скажи.
+        - Ищи закономерности, а не пересказ. Что повторяется с прошлого ретро — отметь.
         - Только чтение: ничего не меняй, не коммить, никуда не пиши.
-        - Пиши по-русски, просто и конкретно, без воды. Таблицы цифр не повторяй — они будут ниже твоего текста.
+        - Пиши по-русски, просто. Формат — коротко и наглядно: пункты списком, в каждом пункте сначала **жирная суть** в 2–5 слов,
+          потом одна строка пояснения. Не больше 5 пунктов в разделе. Никаких абзацев-простыней. Таблицы цифр не повторяй.
 
-        Формат ответа — Markdown, ровно эти разделы:
+        Формат ответа — Markdown, ровно эти разделы (пустые пропусти):
         ## Коротко
-        3–4 строки: как прошёл период.
-        \(prevSection)## Что получилось хорошо
-        ## Что пошло плохо и где теряли время
-        ## Модели
-        Кто как себя показал — по оценкам, ревью и делам задач; где какую модель стоит ставить.
+        3 пункта: как прошёл период.
+        \(prevSection)\(goalSection)\(projectSection)## Темы
+        Во что ушло время: 3–6 тем (группы задач и тегов) — **тема** — задачи (#id) — чем кончилось.
+        ## Твоё общение
+        Где и когда ты активнее всего; как ставишь задачи; где агенты тебя не поняли и ты переспрашивал или поправлял (цитаты коротко, #id);
+        как сформулировать, чтобы попадало с первого раза.
+        \(tagSection)## Модели
+        Кто как себя показал — по оценкам, ревью и делам задач; где какую модель ставить.
+        ## Кривые процессы
+        3–5 процессов, которые работают плохо. Каждый — так: **процесс** — что не так (#id, цифра) → **решение**: что конкретно сделать
+        (правило, флоу, промпт, автоматика, изменение в Пульте).
         ## Что поменять дальше
-        3–5 конкретных пунктов: флоу, промпты, модели на этапах, процесс. Каждый — что сделать и почему (#id).
-        Невыполненные пункты прошлого ретро, которые всё ещё важны, — повтори с пометкой «(с прошлого ретро)».
+        3–5 конкретных шагов на следующий период. Невыполненные пункты прошлого ретро, которые всё ещё важны, — с пометкой «(с прошлого ретро)».
         """
     }
 
-    /// Собрать ретро за период: по умолчанию — от конца прошлого ретро до сейчас.
+    /// Собрать ретро за период: по умолчанию — от конца прошлого ретро до сейчас. `project` — ретро одного проекта.
     /// Возвращает (удалось, короткий итог для истории расписания).
     @discardableResult
-    func runRetro(from: Date? = nil, to: Date? = nil) async -> (ok: Bool, text: String) {
+    func runRetro(from: Date? = nil, to: Date? = nil, project pid: UUID? = nil) async -> (ok: Bool, text: String) {
         guard !retroRunning else { return (false, "уже собирается") }
         retroRunning = true
         defer { retroRunning = false }
+        let scope = pid.flatMap { project($0) }
         let to = min(to ?? Date(), Date())
-        let from = min(from ?? defaultRetroStart(to: to), to.addingTimeInterval(-3600))
-        let period = Self.periodText(from, to)
+        let from = min(from ?? defaultRetroStart(to: to, project: scope?.name), to.addingTimeInterval(-3600))
+        let period = Self.periodText(from, to) + (scope.map { " · \($0.name)" } ?? "")
         backfillOutcomes()   // сигналы ревью у задач, которые судья ещё не видел
-        let rt = retroTasks(from: from, to: to)
-        let stats = retroStats(rt, from: from, to: to)
+        let rt = retroTasks(from: from, to: to, project: pid)
+        let stats = retroStats(rt, from: from, to: to, project: pid)
 
-        // прошлое ретро — его разбор и сравнение цифр
+        // прошлое ретро того же охвата — его разбор и сравнение цифр
         var prev: (doc: RetroDoc, text: String, comparison: String)?
-        if let p = previousRetro(before: to), let text = try? String(contentsOfFile: p.path, encoding: .utf8) {
+        var prevMetrics: RetroMetrics?
+        if let p = previousRetro(before: to, project: scope?.name), let text = try? String(contentsOfFile: p.path, encoding: .utf8) {
             let pFrom = p.from ?? p.end.addingTimeInterval(-7 * 86400)
-            let cmp = retroComparison(prev: retroMetrics(from: pFrom, to: p.end), cur: retroMetrics(from: from, to: to))
-            prev = (p, Self.retroAnalysis(text), cmp)
+            let pm = retroMetrics(from: pFrom, to: p.end, project: pid)
+            prevMetrics = pm
+            prev = (p, Self.retroAnalysis(text), retroComparison(prev: pm, cur: retroMetrics(from: from, to: to, project: pid)))
         }
+        var data = retroData(rt, from: from, to: to, prev: prevMetrics)
+        if let pid { data.tags = data.tags.filter { t in task(t.taskId)?.projectId == pid } }
 
         var analysis = ""
         var who = ""
@@ -316,7 +398,7 @@ extension AppStore {
         if rt.isEmpty {
             analysis = "## Коротко\nЗа этот период в Пульте ничего не происходило — разбирать нечего."
         } else {
-            let prompt = retroPrompt(rt, stats: stats, from: from, to: to, prev: prev)
+            let prompt = retroPrompt(rt, stats: stats, from: from, to: to, prev: prev, scope: scope, data: data)
             for e in [Engine.claude, .codex] {
                 let r = await Self.runJudgeQueued(e, prompt: prompt, cwd: Paths.home)
                 if let t = r.text, t.contains("##") { analysis = AppStore.cleanAgentText(t); who = r.who; break }
@@ -325,23 +407,29 @@ extension AppStore {
             if analysis.isEmpty { analysis = "## Коротко\n_Разбор моделью не получился: \(errors.joined(separator: "; ")). Ниже — только цифры._" }
         }
         let iso = ISO8601DateFormatter()
-        let file = { () -> String in let d = DateFormatter(); d.dateFormat = "yyyy-MM-dd"; return d.string(from: to) }()
+        let file = { () -> String in
+            let d = DateFormatter(); d.dateFormat = "yyyy-MM-dd"
+            return d.string(from: to) + (scope.map { " · " + $0.name.replacingOccurrences(of: "/", with: "-") } ?? "")
+        }()
         let compare = prev.map { "\n## Цифры: прошлое ретро (\($0.doc.title)) → сейчас\n\($0.comparison)\n" } ?? ""
+        let charts = Self.retroMermaid(data)
         let md = """
         ---
         tags: [пульт, ретро]
         period: \(iso.string(from: from)) — \(iso.string(from: to))
-        \(prev.map { "previous: \($0.doc.file)\n" } ?? "")\(who.isEmpty ? "" : "author: \(who)\n")---
+        \(scope.map { "project: \($0.name)\n" } ?? "")\(prev.map { "previous: \($0.doc.file)\n" } ?? "")\(who.isEmpty ? "" : "author: \(who)\n")---
 
         # Ретро · \(period)
 
         \(analysis)
-        \(compare)
+        \(charts.isEmpty ? "" : "\n## Графики\n\n" + charts)\(compare)
         ## Цифры периода
         \(stats)
         """
         try? FileManager.default.createDirectory(at: Self.retroDir, withIntermediateDirectories: true)
-        try? md.write(to: Self.retroDir.appendingPathComponent(file + ".md"), atomically: true, encoding: .utf8)
+        let mdURL = Self.retroDir.appendingPathComponent(file + ".md")
+        try? md.write(to: mdURL, atomically: true, encoding: .utf8)
+        saveRetroData(data, mdPath: mdURL.path)
         if FileManager.default.fileExists(atPath: Paths.vault) {
             let dir = Paths.vaultRoot + "/Ретро"
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
