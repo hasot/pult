@@ -19,11 +19,23 @@ struct ServiceInfo: Identifiable, Hashable {
 }
 
 @MainActor
-final class ServicesModel: ObservableObject {
-    @Published var items: [ServiceInfo] = []
+@Observable
+final class ServicesModel {
+    var items: [ServiceInfo] = []
 
     /// Все мои launchd-агенты из ~/Library/LaunchAgents: что запускают, по какому расписанию, работают ли.
+    /// `launchctl print` на каждый агент — десятки мс каждый, поэтому в фоне.
     func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        Task {
+            items = await Blocking.run { ServicesModel.scan() }
+            refreshing = false
+        }
+    }
+    @ObservationIgnored private var refreshing = false
+
+    nonisolated static func scan() -> [ServiceInfo] {
         let uid = getuid()
         let dir = Paths.home + "/Library/LaunchAgents"
         var out: [ServiceInfo] = []
@@ -67,10 +79,10 @@ final class ServicesModel: ObservableObject {
             }
             out.append(s)
         }
-        items = out.sorted { ($0.mine ? 0 : 1, $0.title) < ($1.mine ? 0 : 1, $1.title) }
+        return out.sorted { ($0.mine ? 0 : 1, $0.title) < ($1.mine ? 0 : 1, $1.title) }
     }
 
-    private static func schedule(_ pl: [String: Any]) -> String {
+    nonisolated private static func schedule(_ pl: [String: Any]) -> String {
         var parts: [String] = []
         if let i = (pl["StartInterval"] as? NSNumber)?.intValue {
             parts.append(i % 3600 == 0 ? "раз в \(i / 3600) ч" : (i % 60 == 0 ? "раз в \(i / 60) мин" : "раз в \(i) с"))
@@ -87,7 +99,7 @@ final class ServicesModel: ObservableObject {
         return parts.isEmpty ? "по запросу" : parts.joined(separator: ", ")
     }
 
-    private func tailLog(_ dir: String) -> [String] {
+    nonisolated private static func tailLog(_ dir: String) -> [String] {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
         let sorted = files.filter { !$0.hasPrefix(".") }.sorted { a, b in

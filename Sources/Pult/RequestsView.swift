@@ -3,8 +3,8 @@ import AppKit
 
 /// «Запросы ко мне» — срочное от людей: ревью PR, ревью анализа, вопросы. Отдельно от моих чатов и досок.
 struct RequestsView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var requests: RequestsSync
+    @Environment(AppStore.self) var store
+    @Environment(RequestsSync.self) var requests
     @Binding var openTask: Int?
     @State private var showDone = false
     @AppStorage("pult.requests.autoRun") private var autoRun = true

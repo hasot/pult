@@ -31,9 +31,9 @@ enum BoardEntry: Identifiable {
 /// Одна доска на проект: если проект связан с Linear — колонки = статусы Linear, карточки = задачи Пульта
 /// (те же сущности, что в работе у агентов), плюс свои колонки «Запросы ко мне» и «Только в Пульте».
 struct BoardView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var monitor: ProcessMonitor
-    @EnvironmentObject var linear: LinearSync
+    @Environment(AppStore.self) var store
+    @Environment(ProcessMonitor.self) var monitor
+    @Environment(LinearSync.self) var linear
     let projectId: UUID?
     var waitingOnly: Bool = false
     /// Доска папки: все её проекты вместе.
@@ -259,8 +259,8 @@ struct BoardView: View {
 }
 
 struct TaskCard: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var monitor: ProcessMonitor
+    @Environment(AppStore.self) var store
+    @Environment(ProcessMonitor.self) var monitor
     let task: TaskItem
     var showLinearState = true
 
@@ -378,8 +378,8 @@ struct TaskCard: View {
 
 /// Полоса «Агенты сейчас»: кто чем занят. Цвет обводки = состояние.
 struct AgentsNowStrip: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var monitor: ProcessMonitor
+    @Environment(AppStore.self) var store
+    @Environment(ProcessMonitor.self) var monitor
     @Binding var openTask: Int?
 
     var body: some View {
@@ -484,8 +484,8 @@ struct IssuePreviewSheet: View {
 /// «+» у проекта: новый чат/задача в своём worktree.
 /// Можно сразу написать модели, выбрать движок и модель, флоу (по умолчанию — просто чат) и привязать задачу Linear.
 struct NewTaskSheet: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var linear: LinearSync
+    @Environment(AppStore.self) var store
+    @Environment(LinearSync.self) var linear
     @Environment(\.dismiss) var dismiss
     let defaultProject: UUID?
     var preset: LinearIssue? = nil

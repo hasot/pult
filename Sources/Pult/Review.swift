@@ -87,8 +87,8 @@ extension AppStore {
 
 /// Кнопка «Сделать ревью» с выбором команды или скила.
 struct ReviewButton: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var ext: ExtensionsModel
+    @Environment(AppStore.self) var store
+    @Environment(ExtensionsModel.self) var ext
     let task: TaskItem
     var onThread: (String) -> Void
 

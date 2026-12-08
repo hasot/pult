@@ -3,7 +3,7 @@ import SwiftUI
 /// «Входящие» — общий чат: все задачи-разговоры в одном списке, сверху то, где ждут меня, и непрочитанное.
 /// Справа — переписка задачи: ответить агентам, принять работу, разобрать запрос, поговорить с моделью.
 struct InboxView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @Binding var openTask: Int?
     @State private var selected: Int?
     @State private var filter = 0   // 0 все, 1 ждут меня, 2 непрочитанные
@@ -116,7 +116,7 @@ struct InboxView: View {
 
 /// Аватарка разговора: агент текущего этапа, запрос из Slack или задача Linear.
 struct ThreadAvatar: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     let task: TaskItem
     var size: CGFloat = 36
 
@@ -144,7 +144,7 @@ struct ThreadAvatar: View {
 
 /// Переписка одной задачи во «Входящих».
 struct ThreadView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     let taskId: Int
     @Binding var openTask: Int?
     @State private var message = ""
@@ -175,12 +175,9 @@ struct ThreadView: View {
                                     Text("В деле пока пусто. Напиши модели — она увидит всё, что есть по задаче.")
                                         .font(.system(size: 12)).foregroundStyle(Palette.faint)
                                 }
-                                ForEach(items) { e in FeedRow(event: e, roles: roles).id(e.id) }
-                                if let s = store.streaming[t.id] {
-                                    HStack(alignment: .top, spacing: 10) {
-                                        Avatar(seed: "pult-\(s.role)", size: 32, ring: Palette.running)
-                                        Text(String(s.text.suffix(2000))).font(.system(size: 13)).foregroundStyle(Color(hex: 0xD6DAE0))
-                                    }.id("stream")
+                                ForEach(items) { e in FeedRow(event: e, roles: roles).equatable().id(e.id) }
+                                if store.streamBox(AppStore.tkey(t.id, "")).active {
+                                    InboxStreamPreview(box: store.streamBox(AppStore.tkey(t.id, ""))).id("stream")
                                 }
                                 Color.clear.frame(height: 1).id("bottom")
                             }.padding(20)
@@ -249,5 +246,16 @@ struct ThreadView: View {
         guard !m.isEmpty else { return }
         if answering { store.answer(t.id, text: m) } else { store.chat(t.id, text: m, engine: engine, model: model) }
         message = ""
+    }
+}
+
+/// Хвост идущего ответа во входящих — читает текст стрима сам, чтобы список не перерисовывался на каждый кусок.
+struct InboxStreamPreview: View {
+    let box: StreamBox
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Avatar(seed: "pult-\(box.role)", size: 32, ring: Palette.running)
+            Text(String(box.text.suffix(2000))).font(.system(size: 13)).foregroundStyle(Color(hex: 0xD6DAE0))
+        }
     }
 }

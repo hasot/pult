@@ -2,13 +2,13 @@ import SwiftUI
 
 /// Секция «Оценки» в правой панели задачи: оценка слепого судьи на каждый шаг модели и моя поправка.
 struct TaskScoresPanel: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     let task: TaskItem
     @State private var open: UUID?
 
     var body: some View {
         let scores = (task.scores ?? []).sorted { $0.ts < $1.ts }
-        let left = store.unjudgedSteps(task.id).count
+        let left = store.unjudgedCount(task.id)
         VStack(alignment: .leading, spacing: 8) {
             if scores.isEmpty {
                 Text(left == 0 ? "Шагов для оценки пока нет — судья оценит работу моделей, когда задача закончится."
@@ -99,7 +99,7 @@ func scoreColor(_ v: Double) -> Color { v >= 4 ? Palette.done : (v >= 3 ? Palett
 
 /// «Рейтинг моделей» на главной: какая модель лучше справляется — по типу шага, за период.
 struct RatingSection: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     /// Открыть экран «Рейтинг моделей».
     var open: (() -> Void)? = nil
     @AppStorage(AppStore.autoJudgeKey) private var autoJudge = true

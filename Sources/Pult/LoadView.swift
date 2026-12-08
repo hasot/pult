@@ -3,8 +3,8 @@ import Charts
 
 /// Экран «Нагрузка»: графики за 30 минут, процессы каждой задачи и всё тяжёлое вне задач — с кнопками «убить».
 struct LoadView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var monitor: ProcessMonitor
+    @Environment(AppStore.self) var store
+    @Environment(ProcessMonitor.self) var monitor
     @Binding var openTask: Int?
     @State private var expanded: Set<Int> = []
     @State private var expandedOther: Set<Int32> = []

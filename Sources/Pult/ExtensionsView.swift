@@ -3,8 +3,8 @@ import AppKit
 
 /// «Плагины и навыки»: всё, что подключено к агентам Claude Code и Codex, — видно и управляется отсюда.
 struct ExtensionsView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var ext: ExtensionsModel
+    @Environment(AppStore.self) var store
+    @Environment(ExtensionsModel.self) var ext
     @AppStorage("pult.extensions.tab") private var tab = "map"
     @State private var query = ""
     @State private var source = "все"

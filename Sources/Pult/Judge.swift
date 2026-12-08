@@ -37,9 +37,17 @@ extension AppStore {
         (e.kind == .agent || e.kind == .chat) && Engine(rawValue: e.engine) != nil && stepKind(e.role) != nil && e.text.count >= 200
     }
 
-    /// Все шаги моделей задачи с подписью и тем, что просили.
+    /// Все шаги моделей задачи с подписью и тем, что просили. Зовётся из правой панели задачи на каждую перерисовку,
+    /// поэтому результат помнится, пока не изменились лента, флоу, названия чатов и роли.
     func judgeSteps(_ id: Int) -> [JudgeStep] {
         guard let t = task(id) else { return [] }
+        let f = feed(id)
+        let stamp = "\(f.count)|\(f.last?.id.uuidString ?? "")|\(t.templateId)|\(t.mainTitle ?? "")|\((t.threads ?? []).map(\.title).joined(separator: "\u{1}"))|\(Catalog.rolesVersion)"
+        return judgeMemo.get(id, stamp: stamp) { computeJudgeSteps(t) }
+    }
+
+    private func computeJudgeSteps(_ t: TaskItem) -> [JudgeStep] {
+        let id = t.id
         let tpl = template(t.templateId)
         let roles = roles(for: t)
         let f = feed(id)
@@ -109,7 +117,7 @@ extension AppStore {
         let now = Date()
         for t in tasks where t.status != .running && t.status != .queue && !t.isExternal && !chatBusy(t.id)
             && !judgeQueue.contains(t.id) && judgingNow != t.id {
-            guard let last = feed(t.id).last?.ts, now.timeIntervalSince(last) > 20 * 60, now.timeIntervalSince(last) < 3 * 86400 else { continue }
+            guard let last = lastEventTime(t.id), now.timeIntervalSince(last) > 20 * 60, now.timeIntervalSince(last) < 3 * 86400 else { continue }
             let left = unjudgedSteps(t.id).count
             guard left > 0 else { continue }
             if let tried = judgeTried[t.id], tried.left == left, now.timeIntervalSince(tried.at) < 6 * 3600 { continue }
@@ -455,12 +463,6 @@ extension AppStore {
     }
 
     /// Задач с неоценёнными шагами — без подписей шагов (те читают роли с диска), для главной.
-    var unjudgedTaskCount: Int {
-        tasks.filter { t in
-            let done = Set((t.scores ?? []).map(\.eventId))
-            return feed(t.id).contains { Self.isStep($0) && !done.contains($0.id) }
-        }.count
-    }
 }
 
 /// «Рейтинг моделей» в Обсидиане — рядом с заметками задач Пульта.

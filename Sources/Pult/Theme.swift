@@ -81,10 +81,11 @@ struct SectionTitle: View {
 
 /// Аватарки агентов: DiceBear bottts, генерятся по имени, кэшируются на диск.
 @MainActor
-final class AvatarCache: ObservableObject {
+@Observable
+final class AvatarCache {
     static let shared = AvatarCache()
-    @Published private var images: [String: NSImage] = [:]
-    private var loading: Set<String> = []
+    private var images: [String: NSImage] = [:]
+    @ObservationIgnored private var loading: Set<String> = []
 
     func image(for seed: String) -> NSImage? {
         if let i = images[seed] { return i }
@@ -109,7 +110,7 @@ struct Avatar: View {
     let seed: String
     var size: CGFloat = 28
     var ring: Color? = nil
-    @ObservedObject private var cache = AvatarCache.shared
+    private var cache: AvatarCache { .shared }
     var body: some View {
         ZStack {
             Circle().fill(Color(hex: 0x101113))

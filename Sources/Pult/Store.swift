@@ -13,6 +13,33 @@ struct LiveAgent: Identifiable, Hashable {
     var state: String
 }
 
+/// Лента задачи — свой наблюдаемый объект: новое событие перерисовывает только экраны, которые читают эту задачу,
+/// а не всё приложение.
+@MainActor @Observable
+final class FeedBox {
+    var events: [FeedEvent] = []
+    /// Прочитана с диска. Наблюдаемое: экран задачи показывает «загружаю», пока лента читается в фоне.
+    var loaded = false
+}
+
+/// Идущий ответ модели. Куски приходят десятками в секунду; в box текст попадает не чаще ~15 раз в секунду
+/// и читается только пузырём ответа — остальной экран задачи из-за него не перерисовывается.
+@MainActor @Observable
+final class StreamBox {
+    var active = false
+    var role = ""
+    var text = ""   // уже очищенный для показа
+}
+
+/// Последнее событие задачи для сайдбара и списков (время, чьё) — без загрузки всей ленты.
+struct ActivityStamp: Equatable {
+    let ts: Date
+    let role: String
+    /// Начало текста — превью во входящих.
+    let text: String
+    init(_ e: FeedEvent) { ts = e.ts; role = e.role; text = String(e.text.prefix(240)) }
+}
+
 private struct PersistedState: Codable {
     var projects: [Project] = []
     var tasks: [TaskItem] = []
@@ -20,17 +47,31 @@ private struct PersistedState: Codable {
     var groups: [String]? = nil   // порядок папок в сайдбаре
 }
 
-@MainActor
-final class AppStore: ObservableObject {
-    @Published var projects: [Project] = []
-    @Published var tasks: [TaskItem] = []
-    @Published var templates: [FlowTemplate] = []
-    @Published var feeds: [Int: [FeedEvent]] = [:]
-    @Published var streaming: [Int: (role: String, text: String)] = [:]
+@MainActor @Observable
+final class AppStore {
+    var projects: [Project] = []
+    var tasks: [TaskItem] = []
+    var templates: [FlowTemplate] = []
+    /// Ленты задач: загружаются при первом обращении, каждая — свой наблюдаемый объект.
+    @ObservationIgnored private var feedBoxes: [Int: FeedBox] = [:]
+    /// Последнее значимое событие задачи (не действие модели и не служебное) — сайдбар, входящие, главная.
+    private(set) var stamps: [Int: ActivityStamp] = [:]
+    /// Время последнего события любого вида — судье, чтобы не грузить ленты всех задач.
+    @ObservationIgnored private var lastEventAt: [Int: Date] = [:]
+    /// Текст идущих ответов — сырой, с отметками \u{1} между кусками. На экран идёт через StreamBox (streamBox(_:)).
+    @ObservationIgnored var streaming: [Int: (role: String, text: String)] = [:] {
+        didSet { streamsChanged(immediate: streaming.count != oldValue.count) }
+    }
+    @ObservationIgnored private var streamBoxes: [String: StreamBox] = [:]
+    @ObservationIgnored private var streamFlushPending = false
+    @ObservationIgnored private var flushedLen: [String: Int] = [:]
     /// Что сейчас происходит в задаче — для индикатора в ленте («готовлю worktree», «думает», «читает файл…»).
-    @Published var activity: [Int: (text: String, since: Date)] = [:]
+    var activity: [Int: (text: String, since: Date)] = [:]
     func setActivity(_ id: Int, _ text: String?) {
-        if let text { activity[id] = (text, activity[id]?.since ?? Date()) } else { activity[id] = nil }
+        if let text {
+            guard activity[id]?.text != text else { return }   // то же самое — не дёргаю экраны
+            activity[id] = (text, activity[id]?.since ?? Date())
+        } else if activity[id] != nil { activity[id] = nil }
     }
 
     /// Шум от хуков Claude Code («hook gave no usable answer») — в ленту не пускаем.
@@ -42,9 +83,9 @@ final class AppStore: ObservableObject {
             .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    @Published var liveAgents: [LiveAgent] = []
+    var liveAgents: [LiveAgent] = []
     /// Настройки Пульта (settings.json) — копия для экранов; меняются через saveSettings или снаружи (`pult config set`).
-    @Published private(set) var settings = Settings.current
+    private(set) var settings = Settings.current
     func saveSettings(_ f: (inout PultSettings) -> Void) {
         Settings.update(f)
         settingsChanged()
@@ -54,9 +95,9 @@ final class AppStore: ObservableObject {
         settings = Settings.current
         if settings.requestsDir != wasRequests { Task { await requests.sync() } }
     }
-    @Published var lastError: String?
+    var lastError: String?
     /// Задачу открыли с доски — показать страницу задачи (как в Jira), а не чат. Сбрасывается, как только экран задачи её прочитал.
-    @Published var openAsPage = false
+    @ObservationIgnored var openAsPage = false
 
     let monitor = ProcessMonitor()
     let services = ServicesModel()
@@ -64,28 +105,30 @@ final class AppStore: ObservableObject {
     let requests = RequestsSync()
     let ext = ExtensionsModel()
     let signals = TaskSignals()
-    private var nextTaskId = 1
-    private var runners: [Int: FlowRunner] = [:]
-    private var chats: [Int: AgentSession] = [:]
+    @ObservationIgnored private var nextTaskId = 1
+    @ObservationIgnored private var runners: [Int: FlowRunner] = [:]
+    @ObservationIgnored private var chats: [Int: AgentSession] = [:]
 
     // MARK: дополнительные чаты задачи — параллельно в том же worktree
-    @Published var threadStreaming: [String: String] = [:]
-    @Published var threadActivity: [String: (text: String, since: Date)] = [:]
-    private var threadChats: [String: AgentSession] = [:]
+    @ObservationIgnored var threadStreaming: [String: String] = [:] {
+        didSet { streamsChanged(immediate: threadStreaming.count != oldValue.count) }
+    }
+    var threadActivity: [String: (text: String, since: Date)] = [:]
+    @ObservationIgnored private var threadChats: [String: AgentSession] = [:]
     /// Обсуждения втроём: вкладка → сессии участников (чтобы «Стоп» и закрытие вкладки их гасили).
-    var councils: [String: [AgentSession]] = [:]
+    @ObservationIgnored var councils: [String: [AgentSession]] = [:]
     /// Комментарии пользователя к идущему обсуждению — участники получат их в следующем раунде.
-    var councilInbox: [String: [String]] = [:]
+    @ObservationIgnored var councilInbox: [String: [String]] = [:]
     static func tkey(_ id: Int, _ th: String) -> String { "\(id)#\(th)" }
     /// Очередь слепого судьи (Judge.swift): задачи, ждущие оценки, и та, что оценивается сейчас.
-    @Published var judgeQueue: [Int] = []
-    @Published var judgingNow: Int?
+    var judgeQueue: [Int] = []
+    var judgingNow: Int?
     /// Когда судья последний раз брался за неоконченный чат и сколько шагов там было (Judge.swift, judgeIdleChats).
-    var judgeTried: [Int: (at: Date, left: Int)] = [:]
+    @ObservationIgnored var judgeTried: [Int: (at: Date, left: Int)] = [:]
     /// Расписания (Schedules.swift) и ретро недели (Retro.swift).
-    @Published var schedules: [PultSchedule] = []
-    @Published var retroRunning = false
-    @Published var retroVersion = 0
+    var schedules: [PultSchedule] = []
+    var retroRunning = false
+    var retroVersion = 0
 
     /// Название чата: "" — первый чат задачи («Чат 1»), иначе дополнительный.
     func chatTitle(_ t: TaskItem, _ th: String) -> String {
@@ -264,7 +307,7 @@ final class AppStore: ObservableObject {
     }
 
     /// Когда каждый чат последний раз получал сообщение — чтобы следующим сообщением дослать, что за это время сделали другие чаты.
-    var lastTurnAt: [String: Date] = [:]
+    @ObservationIgnored var lastTurnAt: [String: Date] = [:]
 
     nonisolated static func chatReport(title: String, transcript: String) -> String? {
         let body = transcript.count > 60000 ? "…(начало переписки обрезано)…\n" + String(transcript.suffix(60000)) : transcript
@@ -315,13 +358,13 @@ final class AppStore: ObservableObject {
             if let i = t.threads?.firstIndex(where: { $0.id == th }) { t.threads![i].engine = engine.rawValue; t.threads![i].model = model }
         }
         threadActivity[k] = (settingUp.contains(id) ? "Готовлю worktree: env-файлы и пакеты" : "Запускаю \(engine.title)", Date())
-        let cwd = t.worktree.isEmpty ? (project(t.projectId)?.path ?? Paths.home) : t.worktree
         let title = t.threads?.first { $0.id == th }?.title ?? th
         Task { @MainActor in
             do {
                 var s = threadChats[k]
                 var first = false
-                while settingUp.contains(id) { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                while settingUp.contains(id) { try await Task.sleep(nanoseconds: 300_000_000) }
+                let cwd = task(id).map { $0.worktree.isEmpty ? (project($0.projectId)?.path ?? Paths.home) : $0.worktree } ?? Paths.home
                 if s == nil || s?.engine != engine {
                     s?.close()
                     threadActivity[k] = ("Запускаю \(engine.title)", threadActivity[k]?.since ?? Date())
@@ -340,7 +383,7 @@ final class AppStore: ObservableObject {
                     var cur = self.threadStreaming[k] ?? ""
                     if cur.hasSuffix("\u{1}") { cur.removeLast(); if !cur.isEmpty { cur += "\n\n" } }
                     self.threadStreaming[k] = cur + c
-                    if let a = self.threadActivity[k] { self.threadActivity[k] = ("Пишет ответ", a.since) }
+                    if let a = self.threadActivity[k], a.text != "Пишет ответ" { self.threadActivity[k] = ("Пишет ответ", a.since) }
                 } }
                 session.onTool = { [weak self] tool in Task { @MainActor in
                     guard let self else { return }
@@ -371,7 +414,7 @@ final class AppStore: ObservableObject {
             }
         }
     }
-    private var inboxTimer: Timer?
+    @ObservationIgnored private var inboxTimer: Timer?
 
     init() {
         load()
@@ -397,13 +440,31 @@ final class AppStore: ObservableObject {
             }
         }
         monitor.start()
-        signals.start(self)
-        // чаты, названные ссылкой (первая строка сообщения), — придумать нормальное название один раз
-        for t in tasks where t.archivedAt == nil && t.linear == nil && !t.isExternal {
-            let firstMsg = feed(t.id).first { $0.kind == .human && $0.thread == nil }?.text ?? ""
-            if Self.linearIdent(in: t.title + "\n" + t.body + "\n" + firstMsg) != nil { linkLinear(t.id, from: t.title + "\n" + t.body + "\n" + firstMsg); continue }
-            guard t.customTitle != true, t.autoTitled != true else { continue }
-            if t.title.hasPrefix("http") || (!firstMsg.isEmpty && firstMsg.hasPrefix(t.title)) { autoTitle(t.id) }
+        if !PerfHarness.on { signals.start(self) }
+        // сайдбару — время и «чьё» последнее событие каждой задачи, по хвостам файлов, не читая ленты целиком
+        Task { await scanStamps() }
+        // ленты задач, которые скорее всего откроют (открытые и свежие), — заранее в фоне: клик по задаче без ожидания
+        let warm = tasks.filter { $0.archivedAt == nil && ($0.status != .done || $0.updatedAt > Date().addingTimeInterval(-3 * 86400)) }
+            .sorted { $0.updatedAt > $1.updatedAt }.prefix(40).map(\.id)
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)   // после первого кадра и разбора хвостов
+            await preloadFeeds(Array(warm))
+            refreshStats()
+        }
+        // чаты, названные ссылкой (первая строка сообщения), — придумать нормальное название один раз;
+        // ленты для этого читаются в фоне, а не на главном потоке при запуске
+        if !PerfHarness.on {
+            let candidates = tasks.filter { $0.archivedAt == nil && $0.linear == nil && !$0.isExternal }.map(\.id)
+            Task {
+                await preloadFeeds(candidates)
+                for id in candidates {
+                    guard let t = task(id), t.linear == nil else { continue }
+                    let firstMsg = feed(t.id).first { $0.kind == .human && $0.thread == nil }?.text ?? ""
+                    if Self.linearIdent(in: t.title + "\n" + t.body + "\n" + firstMsg) != nil { linkLinear(t.id, from: t.title + "\n" + t.body + "\n" + firstMsg); continue }
+                    guard t.customTitle != true, t.autoTitled != true else { continue }
+                    if t.title.hasPrefix("http") || (!firstMsg.isEmpty && firstMsg.hasPrefix(t.title)) { autoTitle(t.id) }
+                }
+            }
         }
         ModelCatalog.probeMissing()
         services.refresh()
@@ -411,9 +472,9 @@ final class AppStore: ObservableObject {
         linear.linkedIds = { [weak self] in self?.tasks.compactMap { $0.linear?.id } ?? [] }
         // раньше задачи из Linear заводились сами — убираем незапущенные (задача Пульта = начатая разработка)
         tasks.removeAll { $0.status == .idle && $0.linear != nil && $0.worktree.isEmpty }
-        linear.start()
+        if !PerfHarness.on { linear.start() }
         requests.onChanged = { [weak self] jobs in self?.applyRequests(jobs) }
-        requests.start()
+        if !PerfHarness.on { requests.start() }
         updateDockBadge()
         launchedExeDate = Self.exeDate()
         inboxTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -429,13 +490,21 @@ final class AppStore: ObservableObject {
             Task { @MainActor in self?.judgeIdleChats(); self?.checkSchedules() }
         }
         schedule()
+        // выход из Пульта — дописать state.json и ленты, не теряя последних четверти секунды
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushSave(sync: true); AppStore.io.sync {} }
+        }
     }
-    private var judgeTimer: Timer?
+    @ObservationIgnored private var judgeTimer: Timer?
     nonisolated static let isTestRun = CommandLine.arguments.contains { $0.hasSuffix("-test") || $0.hasPrefix("--render-") }
+
+    // замер отклика (Perf.swift): текст идущего ответа и его конец
+    func perfStreamText(_ id: Int) -> String { (streaming[id]?.text ?? "").replacingOccurrences(of: "\u{1}", with: "") }
+    func perfEndStream(_ id: Int) { streaming[id] = nil }
 
     // MARK: - Самообновление: бинарник пересобрали — перезапуститься, как только никто не работает
 
-    private var launchedExeDate: Date?
+    @ObservationIgnored private var launchedExeDate: Date?
     private static func exeDate() -> Date? {
         guard let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return nil }
         return (try? FileManager.default.attributesOfItem(atPath: exe.path))?[.modificationDate] as? Date
@@ -448,8 +517,8 @@ final class AppStore: ObservableObject {
               let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return }
         // пока бинарник ещё пишется (swift build / build-app.sh) — подождать следующий тик
         guard Date().timeIntervalSince(now) > 10 else { return }
-        guard !tasks.contains(where: { !$0.isExternal && ($0.status == .running || $0.status == .queue) }), judgingNow == nil else { return }
-        save()
+        guard !tasks.contains(where: { !$0.isExternal && ($0.status == .running || $0.status == .queue) }), judgingNow == nil, settingUp.isEmpty else { return }
+        flushSave(sync: true)
         for a in liveAgents { ProcessTree.killTree(root: a.pid) }
         func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let bundle = Bundle.main.bundleURL
@@ -482,13 +551,31 @@ final class AppStore: ObservableObject {
         groups = s.groups ?? []
     }
 
+    /// Сохранение state.json: изменения за четверть секунды сливаются в одну запись, кодирование и запись — в фоне
+    /// (файл ~0,6 МБ, а save() зовётся на каждое изменение задачи — раньше это было на главном потоке).
     func save() {
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        enc.outputFormatting = [.prettyPrinted]
-        let s = PersistedState(projects: projects, tasks: tasks, nextTaskId: nextTaskId, groups: groups)
-        if let d = try? enc.encode(s) { try? d.write(to: Paths.state, options: .atomic) }
+        guard !saveScheduled else { return }
+        saveScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in MainActor.assumeIsolated { self?.flushSave() } }
     }
+    @ObservationIgnored private var saveScheduled = false
+
+    /// Записать state.json сейчас. sync — дождаться записи (перед выходом из приложения).
+    func flushSave(sync: Bool = false) {
+        saveScheduled = false
+        let s = PersistedState(projects: projects, tasks: tasks, nextTaskId: nextTaskId, groups: groups)
+        let url = Paths.state
+        let work = {
+            let enc = JSONEncoder()
+            enc.dateEncodingStrategy = .iso8601
+            enc.outputFormatting = [.prettyPrinted]
+            if let d = try? enc.encode(s) { try? d.write(to: url, options: .atomic) }
+        }
+        if sync { Self.io.sync(execute: work) } else { Self.io.async(execute: work) }
+    }
+
+    /// Очередь записи на диск: state.json и ленты. Последовательная — порядок записей сохраняется.
+    nonisolated static let io = DispatchQueue(label: "pult.io", qos: .utility)
 
     // MARK: - Lookups
 
@@ -501,18 +588,98 @@ final class AppStore: ObservableObject {
         Catalog.roles(projectPath: project(task.projectId)?.path)
     }
 
-    func feed(_ taskId: Int) -> [FeedEvent] {
-        if let f = feeds[taskId] { return f }
+    func feed(_ taskId: Int) -> [FeedEvent] { feedBox(taskId).events }
+
+    /// Лента задачи без чтения с диска: экран смотрит loaded и, если её ещё нет, грузит в фоне (preloadFeeds).
+    func peekFeedBox(_ taskId: Int) -> FeedBox {
+        if let b = feedBoxes[taskId] { return b }
+        let b = FeedBox()
+        feedBoxes[taskId] = b
+        return b
+    }
+
+    /// Лента задачи как наблюдаемый объект; при первом обращении читается с диска.
+    func feedBox(_ taskId: Int) -> FeedBox {
+        if let b = feedBoxes[taskId], b.loaded { return b }
+        let b = feedBoxes[taskId] ?? FeedBox()
+        feedBoxes[taskId] = b
+        b.events = Self.readFeed(Paths.events(taskId))
+        b.loaded = true
+        return b
+    }
+
+    nonisolated static func readFeed(_ url: URL) -> [FeedEvent] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
         var out: [FeedEvent] = []
-        if let text = try? String(contentsOf: Paths.events(taskId), encoding: .utf8) {
-            let dec = JSONDecoder()
-            dec.dateDecodingStrategy = .iso8601
-            for line in text.split(separator: "\n") {
-                if let e = try? dec.decode(FeedEvent.self, from: Data(line.utf8)) { out.append(e) }
-            }
+        out.reserveCapacity(data.count / 400)
+        for line in data.split(separator: 0x0A) where !line.isEmpty {
+            if let e = try? dec.decode(FeedEvent.self, from: Data(line)) { out.append(e) }
         }
-        feeds[taskId] = out
         return out
+    }
+
+    /// Ленты задач — в фоне, пока их никто не открыл (поиск названий при запуске и т.п.).
+    func preloadFeeds(_ ids: [Int]) async {
+        let todo = ids.filter { feedBoxes[$0]?.loaded != true }
+        guard !todo.isEmpty else { return }
+        let urls = todo.map { ($0, Paths.events($0)) }
+        let loaded = await Blocking.run { () -> [(Int, [FeedEvent])] in
+            var out = [(Int, [FeedEvent])](repeating: (0, []), count: urls.count)
+            DispatchQueue.concurrentPerform(iterations: urls.count) { i in out[i] = (urls[i].0, AppStore.readFeed(urls[i].1)) }
+            return out
+        }
+        for (id, events) in loaded where feedBoxes[id]?.loaded != true {   // пока читали, ленту могли открыть — она уже свежее
+            let b = feedBoxes[id] ?? FeedBox()
+            b.events = events
+            b.loaded = true
+            feedBoxes[id] = b
+        }
+    }
+
+    /// Последнее значимое событие каждой задачи и время последнего события — по хвостам файлов, в фоне при запуске.
+    private func scanStamps() async {
+        let urls = tasks.map { ($0.id, Paths.events($0.id)) }
+        let res = await Blocking.run { () -> [(Int, ActivityStamp?, Date?)] in
+            var out = [(Int, ActivityStamp?, Date?)](repeating: (0, nil, nil), count: urls.count)
+            DispatchQueue.concurrentPerform(iterations: urls.count) { i in
+                let (stamp, last) = AppStore.tailStamp(urls[i].1)
+                out[i] = (urls[i].0, stamp, last)
+            }
+            return out
+        }
+        var st = stamps
+        for (id, stamp, last) in res {
+            if st[id] == nil, let stamp { st[id] = stamp }
+            if lastEventAt[id] == nil, let last { lastEventAt[id] = last }
+        }
+        stamps = st
+    }
+
+    /// С конца файла: последнее событие любого вида и последнее значимое (как lastActivity).
+    nonisolated static func tailStamp(_ url: URL) -> (ActivityStamp?, Date?) {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return (nil, nil) }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        var window: UInt64 = 64 * 1024
+        while true {
+            let start = size > window ? size - window : 0
+            try? h.seek(toOffset: start)
+            let data = h.readDataToEndOfFile()
+            var lines = data.split(separator: 0x0A)
+            if start > 0, !lines.isEmpty { lines.removeFirst() }   // первая строка окна может быть обрезана
+            var last: Date?
+            for line in lines.reversed() {
+                guard let e = try? dec.decode(FeedEvent.self, from: Data(line)) else { continue }
+                if last == nil { last = e.ts }
+                if e.kind != .tool && !isHousekeeping(e) { return (ActivityStamp(e), last) }
+            }
+            if start == 0 { return (nil, last) }
+            window *= 4
+        }
     }
 
     // MARK: - Projects
@@ -526,7 +693,7 @@ final class AppStore: ObservableObject {
 
     // MARK: - Папки проектов и порядок (сайдбар, перетаскивание)
 
-    @Published var groups: [String] = []
+    var groups: [String] = []
 
     func addGroup(_ name: String) {
         let n = name.trimmingCharacters(in: .whitespaces)
@@ -623,7 +790,7 @@ final class AppStore: ObservableObject {
     }
 
     /// Задачи из Linear, чьи команды не связаны ни с одним проектом, — показываем счётчик в «Фоновых службах».
-    @Published var unmappedLinear = 0
+    var unmappedLinear = 0
 
     /// Повторить Linear в задачах Пульта, привязанных к issue: название, статус, описание, метки — всё из Linear.
     /// Задачи Пульта из Linear не создаются сами — только когда я начинаю разработку («Новая задача»).
@@ -716,7 +883,7 @@ final class AppStore: ObservableObject {
     // MARK: - Запросы ко мне (внешний слушатель, см. Requests.swift): ревью PR, ревью анализа, вопросы
 
     /// Первый разбор при запуске Пульта — без уведомлений, чтобы не сыпать пачкой.
-    private var quiet = true
+    @ObservationIgnored private var quiet = true
 
     private func applyRequests(_ jobs: [RequestRef]) {
         defer { quiet = false }
@@ -808,7 +975,7 @@ final class AppStore: ObservableObject {
     private func runRequestReview(_ id: Int, pr: String) {
         let script = RequestsSync.dir + "/review.py"
         Task {
-            let r = await Task.detached { shell(["/usr/bin/python3", script, "prompt", pr]) }.value
+            let r = await Blocking.run { shell(["/usr/bin/python3", script, "prompt", pr]) }
             let out = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
             let prompt = r.code == 0 && !out.isEmpty ? out : """
             Ревью PR #\(pr). Сначала: `git fetch -q origin main && git fetch -q origin pull/\(pr)/head && git checkout -q --detach FETCH_HEAD`.
@@ -829,10 +996,27 @@ final class AppStore: ObservableObject {
 
     // MARK: - Расход: что потратили агенты (по данным движков)
 
+    @ObservationIgnored let judgeMemo = KeyedMemo<Int, [JudgeStep]>()
+    /// Сводки по всем задачам (Stats.swift) — считаются в фоне.
+    let stats = WorkspaceStats()
+    @ObservationIgnored var statsScheduled = false
+    /// Лента, если уже загружена, — без чтения с диска.
+    func loadedFeed(_ id: Int) -> [FeedEvent]? { feedBoxes[id].flatMap { $0.loaded ? $0.events : nil } }
+    @ObservationIgnored private let usageMemo = KeyedMemo<Int, [UsageRow]>()
+
     struct UsageRow: Identifiable { var id: String { key }; let key: String; let engine: String; let model: String; let role: String; var turns: Int; var usage: TurnUsage }
 
     /// Расход по задаче или по всем задачам с даты: по движку · модели · роли.
+    /// По одной задаче — помню, пока лента не изменилась (правая панель задачи зовёт это на каждую перерисовку).
     func usageRows(taskId: Int? = nil, since: Date? = nil) -> [UsageRow] {
+        if let taskId, since == nil {
+            let f = feed(taskId)
+            return usageMemo.get(taskId, stamp: "\(f.count)|\(f.last?.id.uuidString ?? "")") { computeUsageRows(taskId: taskId, since: nil) }
+        }
+        return computeUsageRows(taskId: taskId, since: since)
+    }
+
+    private func computeUsageRows(taskId: Int?, since: Date?) -> [UsageRow] {
         var m: [String: UsageRow] = [:]
         for t in tasks where taskId == nil || t.id == taskId {
             for e in feed(t.id) {
@@ -859,7 +1043,9 @@ final class AppStore: ObservableObject {
 
     /// Последнее событие задачи для сайдбара (время, «непрочитано»). Служебное — закрытие чатов и их отчёты — не считается:
     /// иначе «закрыть все чаты» делает все задачи свежими и непрочитанными разом.
-    func lastActivity(_ id: Int) -> FeedEvent? { feed(id).last { $0.kind != .tool && !Self.isHousekeeping($0) } }
+    func lastActivity(_ id: Int) -> ActivityStamp? { stamps[id] }
+    /// Время последнего события задачи любого вида (без чтения ленты, если она ещё не загружена).
+    func lastEventTime(_ id: Int) -> Date? { lastEventAt[id] ?? feedBoxes[id]?.events.last?.ts }
 
     nonisolated static func isHousekeeping(_ e: FeedEvent) -> Bool {
         e.role == "chat-report" || e.role == "housekeeping"
@@ -867,12 +1053,14 @@ final class AppStore: ObservableObject {
     }
 
     func isUnread(_ t: TaskItem) -> Bool {
-        guard t.status != .backlog, let e = lastActivity(t.id), e.role != "me" else { return false }
+        guard t.status != .backlog, let e = stamps[t.id], e.role != "me" else { return false }
         return e.ts > (t.seenAt ?? .distantPast)
     }
 
     func markSeen(_ id: Int) {
         guard let i = taskIndex(id) else { return }
+        // уже прочитано — не трогаю tasks: каждая запись перерисовывает все экраны, что читают задачи
+        if let seen = tasks[i].seenAt, (stamps[id]?.ts ?? .distantPast) <= seen { return }
         tasks[i].seenAt = Date()
         save()
         updateDockBadge()
@@ -970,34 +1158,38 @@ final class AppStore: ObservableObject {
     }
 
     /// Каждая задача — своё worktree и своя ветка, чтобы задачи шли параллельно.
+    /// git идёт в фоне (`worktree add` в большом репо — секунды): пока задача в settingUp, агенты её не берут
+    /// и чаты ждут — так же, как ждут env и пакеты.
     private func prepareWorktree(_ id: Int) {
-        guard let i = taskIndex(id), let p = project(tasks[i].projectId) else { return }
-        let repo = p.path
-        let isGit = shell(["git", "-C", repo, "rev-parse", "--is-inside-work-tree"]).out.contains("true")
-        guard isGit else {
-            tasks[i].worktree = repo
-            append(id, FeedEvent(kind: .system, text: "Папка проекта не git — работаем прямо в ней, без worktree"))
-            save()
-            return
+        guard let t = task(id), let p = project(t.projectId) else { return }
+        let repo = p.path, name = p.name
+        let slug = t.title.slug.isEmpty ? "task" : t.title.slug
+        settingUp.insert(id)
+        Task {
+            let r = await Blocking.run { () -> (isGit: Bool, base: String, branch: String, wt: String, code: Int32, out: String) in
+                guard shell(["git", "-C", repo, "rev-parse", "--is-inside-work-tree"]).out.contains("true") else { return (false, "", "", "", 0, "") }
+                let base = shell(["git", "-C", repo, "rev-parse", "HEAD"]).out.trimmingCharacters(in: .whitespacesAndNewlines)
+                let branch = "pult/\(id)-\(slug)"
+                let wt = "\((repo as NSString).deletingLastPathComponent)/.pult-worktrees/\(name)/\(id)-\(slug)"
+                try? FileManager.default.createDirectory(atPath: (wt as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                let x = shell(["git", "-C", repo, "worktree", "add", "-b", branch, wt, "HEAD"])
+                return (true, base, branch, wt, x.code, x.out)
+            }
+            var setup = false
+            if !r.isGit {
+                update(id) { $0.worktree = repo }
+                append(id, FeedEvent(kind: .system, text: "Папка проекта не git — работаем прямо в ней, без worktree"))
+            } else if r.code == 0 {
+                update(id) { $0.worktree = r.wt; $0.branch = r.branch; $0.baseRef = r.base }
+                append(id, FeedEvent(kind: .system, text: "Создано worktree \(r.wt) · ветка \(r.branch)"))
+                setup = runSetup(id, repo: repo, worktree: r.wt)
+            } else {
+                update(id) { $0.worktree = repo }
+                append(id, FeedEvent(kind: .error, text: "Не удалось создать worktree, работаем в папке проекта: \(r.out)"))
+            }
+            if !setup { settingUp.remove(id) }
+            schedule()
         }
-        let base = shell(["git", "-C", repo, "rev-parse", "HEAD"]).out.trimmingCharacters(in: .whitespacesAndNewlines)
-        let slug = tasks[i].title.slug.isEmpty ? "task" : tasks[i].title.slug
-        let branch = "pult/\(id)-\(slug)"
-        let parent = (repo as NSString).deletingLastPathComponent
-        let wt = "\(parent)/.pult-worktrees/\(p.name)/\(id)-\(slug)"
-        try? FileManager.default.createDirectory(atPath: (wt as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        let r = shell(["git", "-C", repo, "worktree", "add", "-b", branch, wt, "HEAD"])
-        if r.code == 0 {
-            tasks[i].worktree = wt
-            tasks[i].branch = branch
-            tasks[i].baseRef = base
-            append(id, FeedEvent(kind: .system, text: "Создано worktree \(wt) · ветка \(branch)"))
-            runSetup(id, repo: repo, worktree: wt)
-        } else {
-            tasks[i].worktree = repo
-            append(id, FeedEvent(kind: .error, text: "Не удалось создать worktree, работаем в папке проекта: \(r.out)"))
-        }
-        save()
     }
 
     /// Worktree задачи удалили (через Пульт или руками), а работа продолжается — поднимаем его заново из ветки задачи
@@ -1006,26 +1198,34 @@ final class AppStore: ObservableObject {
         guard let i = taskIndex(id), let p = project(tasks[i].projectId), !tasks[i].branch.isEmpty else { return }
         let wt = tasks[i].worktree
         guard wt.isEmpty || (wt != p.path && !FileManager.default.fileExists(atPath: wt)) else { return }
+        guard !settingUp.contains(id) else { return }   // уже поднимается
         let repo = p.path
-        _ = shell(["git", "-C", repo, "worktree", "prune"])
         let branch = tasks[i].branch
         let slug = String(branch.split(separator: "/").last ?? Substring("task-\(id)"))
         let path = wt.isEmpty ? "\((repo as NSString).deletingLastPathComponent)/.pult-worktrees/\(p.name)/\(slug)" : wt
-        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        let r = shell(["git", "-C", repo, "worktree", "add", path, branch])
-        if r.code == 0 {
-            tasks[i].worktree = path
-            save()
-            append(id, FeedEvent(kind: .system, text: "Worktree восстановлено из ветки \(branch) · \(path)"))
-            runSetup(id, repo: repo, worktree: path)
-        } else {
-            append(id, FeedEvent(kind: .error, text: "Не удалось восстановить worktree из ветки \(branch): \(r.out.prefix(300))"))
+        settingUp.insert(id)   // чаты и флоу ждут, пока worktree поднимется
+        Task {
+            let r = await Blocking.run { () -> (code: Int32, out: String) in
+                _ = shell(["git", "-C", repo, "worktree", "prune"])
+                try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                return shell(["git", "-C", repo, "worktree", "add", path, branch])
+            }
+            var setup = false
+            if r.code == 0 {
+                update(id) { $0.worktree = path }
+                append(id, FeedEvent(kind: .system, text: "Worktree восстановлено из ветки \(branch) · \(path)"))
+                setup = runSetup(id, repo: repo, worktree: path)
+            } else {
+                append(id, FeedEvent(kind: .error, text: "Не удалось восстановить worktree из ветки \(branch): \(r.out.prefix(300))"))
+            }
+            if !setup { settingUp.remove(id) }
+            schedule()
         }
     }
 
     // MARK: - Подготовка worktree: env и пакеты, свой порт
 
-    @Published private(set) var settingUp: Set<Int> = []
+    private(set) var settingUp: Set<Int> = []
 
     static func port(for id: Int) -> Int { 4100 + id % 900 }
 
@@ -1076,10 +1276,12 @@ final class AppStore: ObservableObject {
         return copied
     }
 
-    private func runSetup(_ id: Int, repo: String, worktree: String) {
+    /// true — подготовка пошла и сама снимет settingUp, когда закончит.
+    @discardableResult
+    private func runSetup(_ id: Int, repo: String, worktree: String) -> Bool {
         guard let script = Self.setupScript(repo: repo) else {
             append(id, FeedEvent(kind: .system, text: "Скрипта подготовки нет (.pult/setup.sh в репозитории или общий в настройках) — env и пакеты не ставлю"))
-            return
+            return false
         }
         settingUp.insert(id)
         append(id, FeedEvent(kind: .system, text: "Подготовка worktree: \(script.replacingOccurrences(of: Paths.home, with: "~")) — env-файлы и пакеты…"))
@@ -1088,9 +1290,9 @@ final class AppStore: ObservableObject {
         let env = taskEnv(id).merging(["SUPERSET_ROOT_PATH": repo, "PULT_ROOT_PATH": repo]) { $1 }
         Task {
             let started = Date()
-            let r = await Task.detached { shell(["bash", script], cwd: worktree, env: env) }.value
+            let r = await Blocking.run { shell(["bash", script], cwd: worktree, env: env) }
             // env, которых нет в основном репо, — из самого свежего чекаута в папке envDonors
-            let fromDonors = await Task.detached { Self.copyDonorEnv(repo: repo, worktree: worktree) }.value
+            let fromDonors = await Blocking.run { Self.copyDonorEnv(repo: repo, worktree: worktree) }
             try? (r.out + fromDonors.map { "\nenv (копия): \($0)" }.joined()).write(to: log, atomically: true, encoding: .utf8)
             settingUp.remove(id)
             let envs = r.out.split(separator: "\n").filter { $0.hasPrefix("env: ") }.map { String($0.dropFirst(5)) } + fromDonors
@@ -1102,6 +1304,7 @@ final class AppStore: ObservableObject {
             }
             schedule()
         }
+        return true
     }
 
     // MARK: - Названия чатов
@@ -1138,7 +1341,7 @@ final class AppStore: ObservableObject {
         }
         let f = first.text, rp = reply.text
         Task {
-            guard let title = await Task.detached(operation: { Self.suggestTitle(first: f, reply: rp) }).value else { return }
+            guard let title = await Blocking.run({ Self.suggestTitle(first: f, reply: rp) }) else { return }
             if thread.isEmpty {
                 guard task(id)?.customTitle != true, task(id)?.linear == nil else { return }
                 update(id) { $0.title = title }
@@ -1161,7 +1364,7 @@ final class AppStore: ObservableObject {
             let wt = t.worktree, repo = p.path
             update(id) { $0.worktree = "" }
             Task {
-                let r = await Task.detached { shell(["git", "-C", repo, "worktree", "remove", "--force", wt]) }.value
+                let r = await Blocking.run { shell(["git", "-C", repo, "worktree", "remove", "--force", wt]) }
                 if r.code != 0 { append(id, FeedEvent(kind: .error, text: "Не удалось удалить worktree \(wt): \(r.out.prefix(300))")) }
             }
         }
@@ -1174,20 +1377,34 @@ final class AppStore: ObservableObject {
         enqueueJudge(id)
     }
 
-    /// Незакоммиченные файлы в worktree — пропадут при удалении.
-    func dirtyFiles(_ id: Int) -> [String] {
-        guard let t = task(id), !t.worktree.isEmpty, FileManager.default.fileExists(atPath: t.worktree) else { return [] }
-        return shell(["git", "-C", t.worktree, "status", "--porcelain"]).out.split(separator: "\n").map { String($0.dropFirst(3)) }
+    /// Незакоммиченные файлы в worktree — пропадут при удалении. `git status` в большом репо — сотни мс, поэтому в фоне.
+    func dirtyFiles(_ id: Int) async -> [String] {
+        guard let t = task(id), !t.worktree.isEmpty else { return [] }
+        let wt = t.worktree
+        return await Blocking.run {
+            guard FileManager.default.fileExists(atPath: wt) else { return [] }
+            return shell(["git", "-C", wt, "status", "--porcelain"]).out.split(separator: "\n").map { String($0.dropFirst(3)) }
+        }
     }
 
+    /// Закрыть задачу по кнопке: чистое worktree — сразу, с незакоммиченными файлами — сначала спросить (ask).
+    func archiveAsking(_ id: Int, ask: @escaping ([String]) -> Void, done: @escaping () -> Void = {}) {
+        Task {
+            let d = await dirtyFiles(id)
+            if d.isEmpty { archive(id); done() } else { ask(d) }
+        }
+    }
+
+    /// Удаление worktree с node_modules — секунды: git в фоне.
     func removeWorktree(_ id: Int) {
-        guard let i = taskIndex(id), let p = project(tasks[i].projectId),
-              !tasks[i].branch.isEmpty, tasks[i].worktree != p.path else { return }
-        let r = shell(["git", "-C", p.path, "worktree", "remove", "--force", tasks[i].worktree])
-        append(id, FeedEvent(kind: r.code == 0 ? .system : .error,
-                             text: r.code == 0 ? "Worktree удалено. Ветка \(tasks[i].branch) и вся история задачи остались; напишешь в чат или запустишь агентов — worktree поднимется заново из ветки" : "Не удалось удалить worktree: \(r.out)"))
-        if r.code == 0 { tasks[i].worktree = "" }
-        save()
+        guard let t = task(id), let p = project(t.projectId), !t.branch.isEmpty, t.worktree != p.path, !t.worktree.isEmpty else { return }
+        let repo = p.path, wt = t.worktree, branch = t.branch
+        Task {
+            let r = await Blocking.run { shell(["git", "-C", repo, "worktree", "remove", "--force", wt]) }
+            append(id, FeedEvent(kind: r.code == 0 ? .system : .error,
+                                 text: r.code == 0 ? "Worktree удалено. Ветка \(branch) и вся история задачи остались; напишешь в чат или запустишь агентов — worktree поднимется заново из ветки" : "Не удалось удалить worktree: \(r.out)"))
+            if r.code == 0, task(id)?.worktree == wt { update(id) { $0.worktree = "" } }
+        }
     }
 
     func schedule() {
@@ -1317,12 +1534,13 @@ final class AppStore: ObservableObject {
         setActivity(id, settingUp.contains(id) ? "Готовлю worktree: env-файлы и пакеты" : "Запускаю \(engine.title)")
         let isChat = template(t.templateId)?.stages.isEmpty ?? false
         if isChat { update(id) { if $0.status == .idle { $0.status = .running }; $0.stageModels = ($0.stageModels ?? [:]).merging(["chat": "\(engine.rawValue):\(model)"]) { $1 } } }
-        let cwd = t.worktree.isEmpty ? (project(t.projectId)?.path ?? Paths.home) : t.worktree
         Task { @MainActor in
             do {
                 var s = chats[id]
                 var first = false
-                while settingUp.contains(id) { try await Task.sleep(nanoseconds: 1_000_000_000) }   // ждём env и пакеты
+                while settingUp.contains(id) { try await Task.sleep(nanoseconds: 300_000_000) }   // ждём worktree, env и пакеты
+                // папку беру после ожидания: worktree создаётся в фоне и до этого момента его может ещё не быть
+                let cwd = task(id).map { $0.worktree.isEmpty ? (project($0.projectId)?.path ?? Paths.home) : $0.worktree } ?? Paths.home
                 if s == nil || s?.engine != engine {
                     setActivity(id, "Запускаю \(engine.title)")
                     s?.close()
@@ -1417,14 +1635,16 @@ final class AppStore: ObservableObject {
     func append(_ id: Int, _ e: FeedEvent) {
         var e = e
         if e.thread == "" { e.thread = nil }   // "" — это Чат 1, в ленте он без id
-        var f = feed(id)
-        f.append(e)
-        feeds[id] = f
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        if var d = try? enc.encode(e) {
+        feedBox(id).events.append(e)           // на месте, без копии всей ленты
+        lastEventAt[id] = e.ts
+        if e.kind != .tool && !Self.isHousekeeping(e) { stamps[id] = ActivityStamp(e) }
+        if e.usage != nil || e.kind == .agent || e.kind == .chat { refreshStats() }   // расход и шаги — в сводки
+        let url = Paths.events(id)
+        Self.io.async {
+            let enc = JSONEncoder()
+            enc.dateEncodingStrategy = .iso8601
+            guard var d = try? enc.encode(e) else { return }
             d.append(0x0A)
-            let url = Paths.events(id)
             if let h = try? FileHandle(forWritingTo: url) {
                 h.seekToEndOfFile(); h.write(d); try? h.close()
             } else {
@@ -1438,7 +1658,45 @@ final class AppStore: ObservableObject {
         var text = cur?.role == role ? cur!.text : ""
         if text.hasSuffix("\u{1}") { text.removeLast(); if !text.isEmpty { text += "\n\n" } }   // между кусками ответа был вызов инструмента
         streaming[id] = (role, text + chunk)
-        if activity[id] != nil { activity[id] = ("Пишет ответ", activity[id]!.since) }
+        if let a = activity[id], a.text != "Пишет ответ" { activity[id] = ("Пишет ответ", a.since) }
+    }
+
+    /// Идущий ответ чата для экрана: key — tkey(задача, чат), "" — Чат 1 (и этапы флоу).
+    func streamBox(_ key: String) -> StreamBox {
+        if let b = streamBoxes[key] { return b }
+        let b = StreamBox()
+        streamBoxes[key] = b
+        return b
+    }
+
+    /// Ответ начался или закончился — на экран сразу; новые куски — пачкой, не чаще ~15 раз в секунду.
+    private func streamsChanged(immediate: Bool) {
+        if immediate { flushStreams(); return }
+        guard !streamFlushPending else { return }
+        streamFlushPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.066) { [weak self] in MainActor.assumeIsolated { self?.flushStreams() } }
+    }
+
+    private func flushStreams() {
+        streamFlushPending = false
+        var live: [String: (role: String, text: String)] = [:]
+        for (id, s) in streaming { live[Self.tkey(id, "")] = s }
+        for (k, t) in threadStreaming { live[k] = ("chat", t) }
+        for (k, s) in live {
+            let b = streamBox(k)
+            // текст не менялся с прошлого раза (utf8.count — O(1)) — не пересобираю
+            if b.active, b.role == s.role, flushedLen[k] == s.text.utf8.count { continue }
+            flushedLen[k] = s.text.utf8.count
+            let text = Self.cleanAgentText(s.text.replacingOccurrences(of: "\u{1}", with: ""))
+            if b.text != text { b.text = text }
+            if b.role != s.role { b.role = s.role }
+            if !b.active { b.active = true }
+        }
+        for (k, b) in streamBoxes where b.active && live[k] == nil {
+            b.active = false
+            b.text = ""
+            flushedLen[k] = nil
+        }
     }
 
     /// Ответ модели идёт кусками между вызовами инструментов — следующий кусок начинаем с новой строки.
@@ -1472,19 +1730,22 @@ final class AppStore: ObservableObject {
         update(id) { $0.pr = nil }
         let n = "PR " + pr.label(projectRepo: project(t.projectId).map { ($0.path as NSString).lastPathComponent })
         let wrong: (FeedEvent) -> Bool = { $0.kind == .system && ($0.text.hasPrefix(n + " ") || $0.text.hasPrefix(n + ":")) }
-        let f = feed(id)
-        guard f.contains(where: wrong) else { return }
-        feeds[id] = f.filter { !wrong($0) }
-        // в файле убираем только эти строки, остальное — байт в байт
+        let box = feedBox(id)
+        guard box.events.contains(where: wrong) else { return }
+        let ids = Set(box.events.filter(wrong).map(\.id))
+        box.events.removeAll(where: wrong)
+        // в файле убираем только эти строки, остальное — байт в байт; в очереди записи — после уже начатых дописываний
         let url = Paths.events(id)
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        let kept = text.split(separator: "\n", omittingEmptySubsequences: false).filter { line in
-            guard let e = try? dec.decode(FeedEvent.self, from: Data(line.utf8)) else { return true }
-            return !wrong(e)
+        Self.io.async {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            let kept = text.split(separator: "\n", omittingEmptySubsequences: false).filter { line in
+                guard let e = try? dec.decode(FeedEvent.self, from: Data(line.utf8)) else { return true }
+                return !ids.contains(e.id)
+            }
+            try? kept.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
         }
-        try? kept.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
     /// Остальные PR задачи (другие репозитории, другие ветки).

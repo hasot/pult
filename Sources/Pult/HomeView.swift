@@ -3,9 +3,9 @@ import SwiftUI
 /// «Рабочее место» — с чего начинается Пульт: что у меня есть (проекты, агенты, флоу, навыки, MCP),
 /// что идёт прямо сейчас (ждут меня, работают, открытые чаты) и сколько тратят модели. Только реальные данные.
 struct HomeView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var ext: ExtensionsModel
-    @EnvironmentObject var monitor: ProcessMonitor
+    @Environment(AppStore.self) var store
+    @Environment(ExtensionsModel.self) var ext
+    @Environment(ProcessMonitor.self) var monitor
     @Binding var screen: Screen
     @Binding var openTask: Int?
     @State private var newChatFor: UUID?
@@ -66,7 +66,7 @@ struct HomeView: View {
                 usage
             }.padding(24)
         }
-        .task { if ext.plugins.isEmpty { await ext.load(projects: store.projects) } }
+        .task { store.refreshStats(); if ext.plugins.isEmpty { await ext.load(projects: store.projects) } }
         .sheet(item: Binding(get: { newChatFor.map { IdBox(id: $0) } }, set: { newChatFor = $0?.id })) { b in
             NewTaskSheet(defaultProject: b.id, onCreated: { openTask = $0 })
         }
@@ -137,7 +137,7 @@ struct HomeView: View {
 
     /// Расход за 7 дней — по данным самих движков (ACP usage), по движку и модели.
     private var usage: some View {
-        let rows = store.usageRows(since: Date().addingTimeInterval(-7 * 86400))
+        let rows = store.stats.usage7d   // считается в фоне (Stats.swift), а не чтением всех лент здесь
         let byModel = Dictionary(grouping: rows) { (r: AppStore.UsageRow) -> String in
             let name = Engine(rawValue: r.engine).map { ModelCatalog.label($0, r.model) } ?? r.model
             return "\(r.engine) · \(name)"

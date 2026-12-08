@@ -4,11 +4,12 @@ import Foundation
 /// Папка слушателя — `requestsDir` в настройках; протокол: `jobs/*.json`, `state.json` (вердикты), по желанию `ANALYZE_PROMPT.md` и `review.py`.
 /// Только чтение его jobs/state/logs + состояние PR через `gh`. Сам слушатель Пульт не трогает.
 @MainActor
-final class RequestsSync: ObservableObject {
-    @Published var lastSync: Date?
-    @Published var error: String?
-    @Published var count = 0
-    var onChanged: (([RequestRef]) -> Void)?
+@Observable
+final class RequestsSync {
+    var lastSync: Date?
+    var error: String?
+    var count = 0
+    @ObservationIgnored var onChanged: (([RequestRef]) -> Void)?
 
     nonisolated static var dir: String { Settings.current.requestsDir?.expandingTilde ?? "" }
     nonisolated static var enabled: Bool { !dir.isEmpty }
@@ -28,10 +29,10 @@ final class RequestsSync: ObservableObject {
             .replacingOccurrences(of: "{{ASK}}", with: f("summary").isEmpty ? "см. последнее сообщение треда" : f("summary"))
             + "\n\nТред в Slack: \(f("permalink"))"
     }
-    private var timer: Timer?
-    private var prStates: [String: String] = [:]
-    private var prSyncedAt: Date?
-    private var repo: String?
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var prStates: [String: String] = [:]
+    @ObservationIgnored private var prSyncedAt: Date?
+    @ObservationIgnored private var repo: String?
 
     func start() {
         timer?.invalidate()
@@ -49,7 +50,7 @@ final class RequestsSync: ObservableObject {
         }
         let states = prStates
         let repo = self.repo
-        let jobs = await Task.detached { Self.readJobs(prStates: states, repo: repo) }.value
+        let jobs = await Blocking.run { Self.readJobs(prStates: states, repo: repo) }
         count = jobs.count
         lastSync = Date()
         onChanged?(jobs)
@@ -59,9 +60,9 @@ final class RequestsSync: ObservableObject {
     private func refreshPRs() async {
         if repo == nil { repo = Self.watcherConfig().ghRepo }
         guard let repo else { return }
-        let r = await Task.detached {
+        let r = await Blocking.run {
             shell(["gh", "pr", "list", "-R", repo, "--state", "all", "--limit", "300", "--json", "number,state"])
-        }.value
+        }
         guard r.code == 0, let arr = (try? JSONSerialization.jsonObject(with: Data(r.out.utf8))) as? [[String: Any]] else {
             error = "gh: \(r.out.prefix(160))"
             return

@@ -4,7 +4,7 @@ import Charts
 /// Экран «Ретро»: слева история ретро (общие и по проектам), справа выбранное — показатели с изменением
 /// к прошлому ретро, графики по `retro/<дата>.json`, разбор модели карточками по темам, полные цифры — свёрнуто.
 struct RetroView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @State private var selected: String?
     @State private var pickPeriod = false
     @State private var from = Date()

@@ -2,8 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct TaskDetailView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var monitor: ProcessMonitor
+    @Environment(AppStore.self) var store
     let taskId: Int
     let close: () -> Void
     @State private var filterStage: String? = nil
@@ -32,7 +31,16 @@ struct TaskDetailView: View {
     @AppStorage(LayoutKeys.inspectorHidden) private var inspectorHidden = false
 
     var body: some View {
-        if let t = store.task(taskId), let tpl = store.template(t.templateId) {
+        let _ = PerfHarness.count("taskView")
+        if let t = store.task(taskId), let tpl = store.template(t.templateId), !store.peekFeedBox(taskId).loaded {
+            // лента ещё не прочитана — экран открывается сразу, лента дочитывается в фоне (большие задачи — мегабайт и больше)
+            VStack(spacing: 0) {
+                header(t, tpl)
+                Divider().overlay(Palette.border)
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .task(id: taskId) { await store.preloadFeeds([taskId]) }
+        } else if let t = store.task(taskId), let tpl = store.template(t.templateId) {
             let roles = store.roles(for: t)
             VStack(spacing: 0) {
                 header(t, tpl)
@@ -67,7 +75,7 @@ struct TaskDetailView: View {
             }
             .onChange(of: page) { _, p in store.rememberView(taskId, thread: thread, page: p) }
             .onChange(of: t.threads?.count) { _, _ in if thread.isEmpty, let th = teamThread(t) { thread = th } }
-            .onChange(of: store.feed(t.id).count) { _, _ in store.markSeen(t.id) }
+            .onChange(of: store.lastActivity(t.id)?.ts) { _, _ in store.markSeen(t.id) }   // новое значимое событие в открытой задаче — прочитано
             .onChange(of: thread) { _, th in loadModel(t, th); store.rememberView(taskId, thread: th, page: page) }
             .alert("Название чата", isPresented: Binding(get: { renamingThread != nil }, set: { if !$0 { renamingThread = nil } })) {
                 TextField("Название", text: $threadDraft)
@@ -120,7 +128,7 @@ struct TaskDetailView: View {
     }
 
     private func threadBusy(_ t: TaskItem, _ th: String) -> Bool {
-        store.threadActivity[AppStore.tkey(t.id, th)] != nil || (th.isEmpty && (store.activity[t.id] != nil || store.streaming[t.id] != nil))
+        store.threadActivity[AppStore.tkey(t.id, th)] != nil || (th.isEmpty && (store.activity[t.id] != nil || store.streamBox(AppStore.tkey(t.id, "")).active))
     }
 
     /// Вкладки чатов задачи: Чат 1, Чат 2… — все в одном worktree, параллельно, любой можно закрыть и переключить в обсуждение.
@@ -232,9 +240,7 @@ struct TaskDetailView: View {
     // MARK: Header
 
     private func header(_ t: TaskItem, _ tpl: FlowTemplate) -> some View {
-        let live = store.agents(for: t.id)
-        let load = monitor.totals(roots: live.map(\.pid))
-        return HStack(spacing: 12) {
+        HStack(spacing: 12) {
             Button("← Назад", action: close).buttonStyle(.plain).foregroundStyle(Palette.muted)
             Picker("", selection: $page) {
                 Text("Задача").tag(true)
@@ -258,9 +264,7 @@ struct TaskDetailView: View {
             } label: { Chip(text: tpl.name) }.menuStyle(.borderlessButton).fixedSize()
             TaskBadges(task: t).fixedSize()
             Spacer(minLength: 8)
-            if !live.isEmpty {
-                Text(String(format: "CPU %.0f%% · %@", load.cpu, formatBytes(load.rss))).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
-            }
+            TaskLoadLabel(taskId: t.id)
             if t.status == .running || t.status == .queue {
                 Button("Остановить задачу") { store.stop(t.id) }.tint(Palette.danger)
             } else if t.status == .waiting && (t.waitReason == .stopped || t.waitReason == .error) {
@@ -270,8 +274,7 @@ struct TaskDetailView: View {
                 if !t.worktree.isEmpty {
                     Button("Открыть worktree в Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: t.worktree)) }
                     Button("Удалить worktree…") {
-                        let d = store.dirtyFiles(t.id)
-                        if d.isEmpty { store.removeWorktree(t.id) } else { confirmRemove = d }
+                        Task { let d = await store.dirtyFiles(t.id); if d.isEmpty { store.removeWorktree(t.id) } else { confirmRemove = d } }
                     }
                 }
                 Button("Удалить задачу", role: .destructive) { store.delete(t.id); close() }
@@ -420,7 +423,8 @@ struct TaskDetailView: View {
         let all = store.feed(t.id)
         let list = items(all)
         let k = AppStore.tkey(t.id, thread)
-        let stream: (role: String, text: String)? = thread.isEmpty ? store.streaming[t.id] : store.threadStreaming[k].map { ("chat", $0) }
+        let stream = store.streamBox(k)   // здесь читаю только active и role; текст читает сам пузырь ответа
+        let streaming = stream.active
         let busy = threadBusy(t, thread)
         let threadTitle = t.threads?.first { $0.id == thread }?.title
         // события только этого чата: работа других чатов задачи не должна прокручивать открытый
@@ -442,14 +446,15 @@ struct TaskDetailView: View {
                         case .event(let e): FeedRow(event: e, roles: roles, onDiscuss: e.kind == .agent || e.kind == .chat ? { ev in
                             let text = AppStore.cleanAgentText(ev.text)
                             if let th = store.startCouncil(t.id, topic: text, author: Engine(rawValue: ev.engine) ?? .claude, work: text) { thread = th }
-                        } : nil).id(e.id)
-                        case .tools(let l): ToolGroup(events: l, live: stream == nil && busy && l.last?.id == list.last?.id).id(l[0].id)
+                        } : nil).equatable().id(e.id)
+                        case .tools(let l): ToolGroup(events: l, live: !streaming && busy && l.last?.id == list.last?.id).id(l[0].id)
                         }
                     }
-                    if let s = stream {
-                        AgentMessage(seed: "pult-\(s.role)", name: threadTitle ?? roles[s.role]?.name ?? (s.role == "chat" ? "Чат" : s.role), badge: nil,
-                                     time: nil, text: AppStore.cleanAgentText(s.text.replacingOccurrences(of: "\u{1}", with: "")), live: true)
-                            .id("stream")
+                    if streaming {
+                        StreamingMessage(box: stream, name: threadTitle ?? roles[stream.role]?.name ?? (stream.role == "chat" ? "Чат" : stream.role)) {
+                            if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+                        }
+                        .id("stream")
                     }
                     ActivityRow(task: t, roles: roles, thread: thread).id("activity")
                     if list.isEmpty && (!thread.isEmpty || store.isCouncil(t, thread)) {
@@ -473,7 +478,6 @@ struct TaskDetailView: View {
                 stickToBottom = true
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            .onChange(of: stream?.text.count ?? 0) { _, _ in if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: ((thread.isEmpty ? store.activity[t.id]?.text : nil) ?? store.threadActivity[k]?.text) ?? "") { _, _ in if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: thread) { _, _ in stickToBottom = true; shown = Self.feedPage; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { proxy.scrollTo("bottom", anchor: .bottom) } }
         }
@@ -482,9 +486,11 @@ struct TaskDetailView: View {
 
     // MARK: Side: wait / summary / decisions / chat
 
+    private static let detailsDate: DateFormatter = { let df = DateFormatter(); df.locale = Locale(identifier: "ru"); df.dateFormat = "d MMM yyyy, HH:mm"; return df }()
+
     /// «Детали» на странице задачи: поля как в Jira.
     private func details(_ t: TaskItem, _ tpl: FlowTemplate) -> some View {
-        let df = DateFormatter(); df.locale = Locale(identifier: "ru"); df.dateFormat = "d MMM yyyy, HH:mm"
+        let df = Self.detailsDate
         let feed = store.feed(t.id)
         let chats = 1 + (t.threads?.filter(\.isOpen).count ?? 0)
         let closedChats = t.threads?.filter { !$0.isOpen }.count ?? 0
@@ -512,7 +518,8 @@ struct TaskDetailView: View {
 
     private func sideColumn(_ t: TaskItem, _ tpl: FlowTemplate, _ roles: [String: AgentRole]) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            // ленивая: секции ниже экрана (решения, PR, источник) не собираются и не раскладываются при открытии задачи
+            LazyVStack(alignment: .leading, spacing: 16) {
                 if page { details(t, tpl) }
                 if t.status == .waiting && t.waitReason != .external {
                     VStack(alignment: .leading, spacing: 8) {
@@ -525,7 +532,7 @@ struct TaskDetailView: View {
                     .padding(12).background(Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: 0x5A4520)))
                 }
-                if !(t.scores ?? []).isEmpty || !store.unjudgedSteps(t.id).isEmpty {
+                if !(t.scores ?? []).isEmpty || store.unjudgedCount(t.id) > 0 {
                     CollapsibleSection(id: "scores", title: "Оценки моделей") { TaskScoresPanel(task: t) }
                 }
                 CollapsibleSection(id: "report", title: "Отчёт") {
@@ -706,14 +713,23 @@ struct TaskDetailView: View {
 
 }
 
-struct FeedRow: View {
+/// Запись ленты. Equatable: событие после записи не меняется, поэтому при новом событии в ленте
+/// SwiftUI не пересчитывает уже показанные записи (разбор Markdown, таблицы, ссылки на файлы).
+struct FeedRow: View, Equatable {
     let event: FeedEvent
     let roles: [String: AgentRole]
     /// «Обсудить втроём» на ответе агента; nil — кнопки нет.
     var onDiscuss: ((FeedEvent) -> Void)? = nil
+    /// Версия ролей (Catalog.rolesVersion): переименовали роль — запись перерисуется с новым именем.
+    var rolesVersion = Catalog.rolesVersion
+
+    nonisolated static func == (a: FeedRow, b: FeedRow) -> Bool {
+        a.event.id == b.event.id && a.rolesVersion == b.rolesVersion && (a.onDiscuss == nil) == (b.onDiscuss == nil)
+    }
     static let df: DateFormatter = { let d = DateFormatter(); d.dateFormat = "HH:mm"; return d }()
 
     var body: some View {
+        let _ = PerfHarness.count("feedRow")
         switch event.kind {
         case .stage:
             HStack(spacing: 10) {
@@ -807,6 +823,35 @@ struct FeedRow: View {
     }
 }
 
+/// CPU и память агентов задачи в шапке — отдельная вью: замер процессов раз в 3 с перерисовывает только её.
+struct TaskLoadLabel: View {
+    @Environment(AppStore.self) var store
+    @Environment(ProcessMonitor.self) var monitor
+    let taskId: Int
+
+    var body: some View {
+        let live = store.agents(for: taskId)
+        if !live.isEmpty {
+            let load = monitor.totals(roots: live.map(\.pid))
+            Text(String(format: "CPU %.0f%% · %@", load.cpu, formatBytes(load.rss))).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
+        }
+    }
+}
+
+/// Идущий ответ модели. Единственная вью, которая читает текст стрима: новые куски перерисовывают только её,
+/// а не ленту, шапку и правую панель задачи.
+struct StreamingMessage: View {
+    let box: StreamBox
+    let name: String
+    let onGrow: () -> Void
+
+    var body: some View {
+        let _ = PerfHarness.count("stream")
+        AgentMessage(seed: "pult-\(box.role)", name: name, badge: nil, time: nil, text: box.text, live: true)
+            .onChange(of: box.text.count) { _, _ in onGrow() }
+    }
+}
+
 /// Ответ модели: аватар и имя сверху, текст без карточки — как в чат-приложениях.
 struct AgentMessage: View {
     let seed: String
@@ -860,8 +905,12 @@ struct MediaLinks: View {
     let text: String
 
     static let exts = "png|jpe?g|gif|webp|heic|mp4|mov|m4v|webm|mp3|m4a|wav|aac|pdf"
-    static func paths(_ text: String) -> [String] {
-        guard let re = try? NSRegularExpression(pattern: #"(?:~|/)[^\s`'"<>()\[\]*]+\.(?:"# + exts + ")\\b", options: .caseInsensitive) else { return [] }
+    private static let re = try? NSRegularExpression(pattern: #"(?:~|/)[^\s`'"<>()\[\]*]+\.(?:"# + exts + ")\\b", options: .caseInsensitive)
+    private static let cache = TextCache<[String]>(limit: 800)
+    /// Пути к медиа в тексте, которые есть на диске. Регулярка и проверка файлов — один раз на текст, а не на каждую перерисовку.
+    static func paths(_ text: String) -> [String] { cache.get(text) { findPaths(text) } }
+    private static func findPaths(_ text: String) -> [String] {
+        guard let re else { return [] }
         var seen = Set<String>()
         return re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { m in
             guard let r = Range(m.range, in: text) else { return nil }
@@ -928,7 +977,7 @@ struct ToolGroup: View {
 
 /// Внизу ленты — что происходит прямо сейчас, со временем: готовлю worktree → запускаю движок → думает → читает файл → пишет ответ.
 struct ActivityRow: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     let task: TaskItem
     let roles: [String: AgentRole]
     var thread = ""
@@ -937,7 +986,7 @@ struct ActivityRow: View {
         let a = thread.isEmpty ? (store.activity[task.id] ?? store.threadActivity[AppStore.tkey(task.id, "")]) : store.threadActivity[AppStore.tkey(task.id, thread)]
         let setup = store.settingUp.contains(task.id) && (thread.isEmpty || a != nil)
         let isFlow = !(store.template(task.templateId)?.stages.isEmpty ?? true)
-        let flowRunning = thread.isEmpty && isFlow && a == nil && (task.status == .running || task.status == .queue) && store.streaming[task.id] == nil
+        let flowRunning = thread.isEmpty && isFlow && a == nil && (task.status == .running || task.status == .queue) && !store.streamBox(AppStore.tkey(task.id, "")).active
         if a != nil || setup || flowRunning {
             let text: String = {
                 if let a { return a.text }
@@ -987,7 +1036,13 @@ struct MarkdownText: View {
         line.range(of: #"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$"#, options: .regularExpression) != nil
     }
 
-    private var blocks: [Block] {
+    private static let blockCache = TextCache<[Block]>(limit: 800)
+    private static let inlineCache = TextCache<AttributedString>(limit: 6000)
+
+    /// Разбор — один раз на текст: лента перерисовывается часто, а ответы в ней не меняются.
+    private var blocks: [Block] { Self.blockCache.get(text) { parse() } }
+
+    private func parse() -> [Block] {
         var out: [Block] = []
         var para: [String] = []
         var code: [String]? = nil
@@ -1040,8 +1095,9 @@ struct MarkdownText: View {
     }
 
     private func inline(_ s: String) -> Text {
-        if let a = try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) { return Text(a) }
-        return Text(s)
+        Text(Self.inlineCache.get(s) {
+            (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        })
     }
 
     var body: some View {
@@ -1090,15 +1146,23 @@ struct MarkdownTable: View {
     private static func plain(_ s: String) -> String {
         s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "__", with: "")
     }
+    private static let numericCache = TextCache<Bool>(limit: 6000)
+    private static let widthCache = TextCache<CGFloat>(limit: 6000)
+
     /// Число, процент, «64/518/252», «124 (16,2%)» — такие колонки выравниваю вправо.
-    private static func numeric(_ s: String) -> Bool {
+    private static func numeric(_ s: String) -> Bool { numericCache.get(s) { isNumeric(s) } }
+    private static func isNumeric(_ s: String) -> Bool {
         let p = plain(s).trimmingCharacters(in: .whitespaces)
         return !p.isEmpty && p.range(of: #"^[-+−~≈]?[\d\s.,/%()*×x+−-]+[a-zA-Zа-яА-Я%]{0,3}\*?$"#, options: .regularExpression) != nil
             && p.contains(where: \.isNumber)
     }
 
     /// Ширина текста ячейки тем же шрифтом (жирный — если в ячейке есть **), без переносов.
+    /// Замер через AppKit дорогой, а таблица перерисовывается вместе с лентой — помню по тексту, размеру и жирности.
     private static func measure(_ s: String, size: CGFloat, bold: Bool) -> CGFloat {
+        widthCache.get("\(size)|\(bold || s.contains("**") ? 1 : 0)|\(s)") { measureNow(s, size: size, bold: bold) }
+    }
+    private static func measureNow(_ s: String, size: CGFloat, bold: Bool) -> CGFloat {
         let base = NSFont.systemFont(ofSize: size, weight: bold || s.contains("**") ? .semibold : .regular)
         let font = NSFont(descriptor: base.fontDescriptor.addingAttributes([.featureSettings: [[
             NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,

@@ -3,7 +3,7 @@ import AppKit
 
 /// Откуда задача (Linear / запрос из Slack), запуск агентов и моя пометка — в боковой панели задачи и во «Входящих».
 struct TaskSourcePanel: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     let task: TaskItem
     var compact = false
     @State private var templateId = ""

@@ -76,17 +76,18 @@ struct DevServer: Equatable, Identifiable {
 }
 
 @MainActor
-final class TaskSignals: ObservableObject {
-    @Published var servers: [Int: [DevServer]] = [:]
-    @Published var checkingPR: Set<Int> = []
-    @Published var prCheckedAt: [Int: Date] = [:]
+@Observable
+final class TaskSignals {
+    var servers: [Int: [DevServer]] = [:]
+    var checkingPR: Set<Int> = []
+    var prCheckedAt: [Int: Date] = [:]
     /// Стенд задачи: последняя ссылка со stage/preview в адресе из ленты задачи, и отвечает ли он (HTTP-код).
-    @Published var stands: [Int: Stand] = [:]
+    var stands: [Int: Stand] = [:]
     struct Stand: Equatable { let url: String; var code: Int?; var checked: Date? }
-    weak var store: AppStore?
-    private var serverTimer: Timer?
-    private var prTimer: Timer?
-    private var prRunning = false
+    @ObservationIgnored weak var store: AppStore?
+    @ObservationIgnored private var serverTimer: Timer?
+    @ObservationIgnored private var prTimer: Timer?
+    @ObservationIgnored private var prRunning = false
 
     func start(_ store: AppStore) {
         self.store = store
@@ -97,7 +98,7 @@ final class TaskSignals: ObservableObject {
 
     // MARK: серверы — lsof: кто слушает TCP, и у кого из них рабочая папка внутри worktree задачи
 
-    private var lastReap = Date.distantPast
+    @ObservationIgnored private var lastReap = Date.distantPast
 
     /// Простой и лимит: гасим общий сервер задачи, если по ней давно никто не работает, и лишние сверх лимита.
     private func reapServers() {
@@ -128,7 +129,7 @@ final class TaskSignals: ObservableObject {
         reapServers()
         let trees = store.tasks.filter { !$0.worktree.isEmpty && $0.worktree != store.project($0.projectId)?.path }.map { ($0.id, $0.worktree) }
         guard !trees.isEmpty else { if !servers.isEmpty { servers = [:] }; return }
-        let found = await Task.detached { () -> [Int: [DevServer]] in
+        let found = await Blocking.run { () -> [Int: [DevServer]] in
             let l = shell(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]).out
             var ports: [Int32: (String, Set<Int>)] = [:]
             var pid: Int32 = 0
@@ -159,7 +160,7 @@ final class TaskSignals: ObservableObject {
                 }
             }
             return out.mapValues { $0.sorted { $0.port < $1.port } }
-        }.value
+        }
         if found != servers {
             // переходы — в ленту задачи (кроме первого прохода после запуска Пульта)
             if scannedOnce {
@@ -180,14 +181,24 @@ final class TaskSignals: ObservableObject {
         }
         scannedOnce = true
     }
-    private var scannedOnce = false
+    @ObservationIgnored private var scannedOnce = false
 
     /// Последний запуск локального сервера в задаче — по ленте: события Пульта, команды модели (`$ pnpm dev …`), её слова «сервер поднят на :4236».
     struct Launch { let port: Int?; let at: Date; let how: String }
+    // регулярки компилирую один раз, а не на каждый вызов из body
+    private static let devCmd = try! NSRegularExpression(pattern: #"\b(next dev|next start|vite|webpack serve|storybook dev|(pnpm|npm|yarn|bun)( --filter[= ]\S+| -F \S+| -C \S+)*( run)? (dev|start|serve|preview)\b|turbo( run)? dev)"#, options: .caseInsensitive)
+    private static let portRe = try! NSRegularExpression(pattern: #"(?:PORT=|--port[= ]|-p )(\d{2,5})"#)
+    private static let saidRe = try! NSRegularExpression(pattern: #"(?i)(dev-?сервер|сервер|server)[^\n]{0,50}?(?:localhost)?:(\d{4,5})"#)
+    private static let colonPort = try! NSRegularExpression(pattern: #":(\d+)"#)
+    private static let launchMemo = KeyedMemo<Int, Launch?>()
+
+    /// То же с памятью по задаче: панель PR и сервера зовёт это на каждую перерисовку, а лента бывает в тысячи событий.
+    static func lastLaunch(taskId: Int, _ feed: [FeedEvent], taskPort: Int) -> Launch? {
+        launchMemo.get(taskId, stamp: "\(feed.count)|\(feed.last?.id.uuidString ?? "")") { lastLaunch(feed, taskPort: taskPort) }
+    }
+
     static func lastLaunch(_ feed: [FeedEvent], taskPort: Int) -> Launch? {
-        let devCmd = try! NSRegularExpression(pattern: #"\b(next dev|next start|vite|webpack serve|storybook dev|(pnpm|npm|yarn|bun)( --filter[= ]\S+| -F \S+| -C \S+)*( run)? (dev|start|serve|preview)\b|turbo( run)? dev)"#, options: .caseInsensitive)
-        let portRe = try! NSRegularExpression(pattern: #"(?:PORT=|--port[= ]|-p )(\d{2,5})"#)
-        let saidRe = try! NSRegularExpression(pattern: #"(?i)(dev-?сервер|сервер|server)[^\n]{0,50}?(?:localhost)?:(\d{4,5})"#)
+        let devCmd = Self.devCmd, portRe = Self.portRe, saidRe = Self.saidRe
         func first(_ re: NSRegularExpression, _ t: String, _ g: Int) -> String? {
             let ns = t as NSString
             guard let m = re.firstMatch(in: t, range: NSRange(location: 0, length: ns.length)), m.range(at: g).location != NSNotFound else { return nil }
@@ -196,7 +207,7 @@ final class TaskSignals: ObservableObject {
         for e in feed.reversed() {
             switch e.kind {
             case .system where e.text.hasPrefix("Локальный сервер поднят на :"):
-                return Launch(port: first(try! NSRegularExpression(pattern: #":(\d+)"#), e.text, 1).flatMap { Int($0) }, at: e.ts, how: "видел Пульт")
+                return Launch(port: first(colonPort, e.text, 1).flatMap { Int($0) }, at: e.ts, how: "видел Пульт")
             case .tool where e.text.hasPrefix("$ "):
                 let ns = e.text as NSString
                 if devCmd.firstMatch(in: e.text, range: NSRange(location: 0, length: ns.length)) != nil {
@@ -257,8 +268,9 @@ final class TaskSignals: ObservableObject {
 
     // MARK: стенд — ссылка из ленты (stage/preview в адресе), проверяем, отвечает ли
 
-    static func standURL(in feed: [FeedEvent]) -> String? {
-        let re = try! NSRegularExpression(pattern: #"https?://[A-Za-z0-9.-]*(stage|preview|staging)[A-Za-z0-9.-]*(:\d+)?(/[^\s)\]>"'`]*)?"#, options: .caseInsensitive)
+    nonisolated(unsafe) private static let standRe = try! NSRegularExpression(pattern: #"https?://[A-Za-z0-9.-]*(stage|preview|staging)[A-Za-z0-9.-]*(:\d+)?(/[^\s)\]>"'`]*)?"#, options: .caseInsensitive)
+    nonisolated static func standURL(in feed: [FeedEvent]) -> String? {
+        let re = standRe
         for e in feed.reversed() where e.kind == .chat || e.kind == .agent || e.kind == .system {
             let ns = e.text as NSString
             if let m = re.matches(in: e.text, range: NSRange(location: 0, length: ns.length)).last {
@@ -271,8 +283,13 @@ final class TaskSignals: ObservableObject {
     func checkStands(only id: Int? = nil) async {
         guard let store else { return }
         let dayAgo = Date().addingTimeInterval(-3 * 86400)
-        for t in store.tasks where !t.isExternal && (id == nil ? (t.status != .done || t.updatedAt > dayAgo) : t.id == id) && t.pr?.state != "MERGED" {
-            guard let url = Self.standURL(in: store.feed(t.id)), let u = URL(string: url) else { continue }
+        let list = store.tasks.filter { t in !t.isExternal && (id == nil ? (t.status != .done || t.updatedAt > dayAgo) : t.id == id) && t.pr?.state != "MERGED" }
+        // ленты — в фоне, и поиск ссылок по ним (тысячи событий) — тоже в фоне, а не на главном потоке раз в минуту
+        await store.preloadFeeds(list.map(\.id))
+        let feeds = list.map { ($0.id, store.feed($0.id)) }
+        let urls = await Blocking.run { Dictionary(uniqueKeysWithValues: feeds.map { ($0.0, TaskSignals.standURL(in: $0.1)) }) }
+        for t in list {
+            guard let url = urls[t.id] ?? nil, let u = URL(string: url) else { continue }
             var req = URLRequest(url: u)
             req.timeoutInterval = 10
             let code = (try? await URLSession.shared.data(for: req)).flatMap { ($0.1 as? HTTPURLResponse)?.statusCode }
@@ -306,7 +323,7 @@ final class TaskSignals: ObservableObject {
             checkingPR.insert(t.id)
             let branch = t.branch, known = t.pr
             let wt = t.worktree
-            let res = await Task.detached { () -> (pr: PRInfo?, wrong: Bool) in
+            let res = await Blocking.run { () -> (pr: PRInfo?, wrong: Bool) in
                 // агент мог переключить worktree на свою ветку (`git checkout -b feature/…`) — смотрим и её
                 let current = FileManager.default.fileExists(atPath: wt)
                     ? shell(["git", "branch", "--show-current"], cwd: wt).out.trimmingCharacters(in: .whitespacesAndNewlines) : ""
@@ -320,7 +337,7 @@ final class TaskSignals: ObservableObject {
                 guard let fresh = Self.fetchPR(ref: String(known.number), cwd: cwd) else { return (nil, false) }   // сеть/gh — не трогаем
                 let heads = Set(branches + branches.map { Self.upstream($0, cwd: cwd) })
                 return heads.contains(fresh.head ?? "") ? (fresh, false) : (nil, true)
-            }.value
+            }
             if res.wrong { store.dropPR(t.id) }
             if let pr = res.pr { store.setPR(t.id, pr) }
             await refreshMorePRs(t.id, cwd: cwd)
@@ -342,28 +359,35 @@ final class TaskSignals: ObservableObject {
             let c = url.split(separator: "/")
             guard c.count >= 4 else { continue }
             let repo = String(c[2]) + "/" + String(c[3])
-            let pr = await Task.detached { Self.fetchPR(ref: n, cwd: Paths.home, repo: repo) }.value
+            let pr = await Blocking.run { Self.fetchPR(ref: n, cwd: Paths.home, repo: repo) }
             if let pr { store.setReviewPR(t.id, pr) }
         }
     }
 
+    nonisolated(unsafe) static let prLinkRe = try! NSRegularExpression(pattern: #"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+"#)
+
     /// Ссылки на PR в чате задачи, которые не проверены и оказались чужими или старыми, — второй раз не спрашиваем.
-    private var notOurs: Set<String> = []
-    private var myLogin: String?
+    @ObservationIgnored private var notOurs: Set<String> = []
+    @ObservationIgnored private var myLogin: String?
 
     /// Остальные PR задачи: ссылки github.com/…/pull/N из ответов агентов. Свои — если автор я и PR создан после задачи.
     func refreshMorePRs(_ id: Int, cwd: String) async {
         guard let store, let t = store.task(id) else { return }
         let main = t.pr?.url
         let known = Set((t.morePRs ?? []).map(\.url))
-        var urls: [String] = []
-        let re = try! NSRegularExpression(pattern: #"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+"#)
-        for e in store.feed(id) where e.kind != .human {
-            let ns = e.text as NSString
-            for m in re.matches(in: e.text, range: NSRange(location: 0, length: ns.length)) {
-                let u = ns.substring(with: m.range)
-                if u != main && !urls.contains(u) && !notOurs.contains(u) { urls.append(u) }
+        let feed = store.feed(id), skip = notOurs
+        // ссылки на PR по всей ленте — в фоне
+        let urls = await Blocking.run { () -> [String] in
+            var urls: [String] = [], seen = Set<String>()
+            let re = TaskSignals.prLinkRe
+            for e in feed where e.kind != .human && e.text.contains("github.com/") {
+                let ns = e.text as NSString
+                for m in re.matches(in: e.text, range: NSRange(location: 0, length: ns.length)) {
+                    let u = ns.substring(with: m.range)
+                    if u != main && !skip.contains(u) && seen.insert(u).inserted { urls.append(u) }
+                }
             }
+            return urls
         }
         let fresh = urls.filter { !known.contains($0) }
         let open = (t.morePRs ?? []).filter { $0.state == "OPEN" && $0.url != main }.map(\.url)
@@ -373,7 +397,7 @@ final class TaskSignals: ObservableObject {
         }
         let since = t.createdAt.addingTimeInterval(-3600)
         let login = myLogin
-        let res = await Task.detached { () -> (login: String?, prs: [PRInfo], rejected: [String]) in
+        let res = await Blocking.run { () -> (login: String?, prs: [PRInfo], rejected: [String]) in
             let me = login ?? shell(["gh", "api", "user", "--jq", ".login"], cwd: cwd).out.trimmingCharacters(in: .whitespacesAndNewlines)
             var prs: [PRInfo] = [], rejected: [String] = []
             for u in fresh {
@@ -385,7 +409,7 @@ final class TaskSignals: ObservableObject {
             }
             for u in open { if let pr = Self.fetchPR(ref: u, cwd: cwd) { prs.append(pr) } }
             return (me.isEmpty ? nil : me, prs, rejected)
-        }.value
+        }
         myLogin = res.login
         notOurs.formUnion(res.rejected)
         guard let cur = store.task(id) else { return }
@@ -444,8 +468,8 @@ final class TaskSignals: ObservableObject {
 
 /// Значки задачи: PR и сервер — в шапке задачи, в сайдбаре и на карточках.
 struct TaskBadges: View {
-    @EnvironmentObject var signals: TaskSignals
-    @EnvironmentObject var store: AppStore
+    @Environment(TaskSignals.self) var signals
+    @Environment(AppStore.self) var store
     let task: TaskItem
     var compact = false
 
@@ -547,8 +571,8 @@ struct TaskBadges: View {
 
 /// Блок правой панели: PR (статус, проверки, ревью) и серверы задачи.
 struct TaskPRServerPanel: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var signals: TaskSignals
+    @Environment(AppStore.self) var store
+    @Environment(TaskSignals.self) var signals
     let task: TaskItem
     var onThread: (String) -> Void = { _ in }
 
@@ -608,7 +632,7 @@ struct TaskPRServerPanel: View {
             }
             let servers = signals.servers[task.id] ?? []
             if servers.isEmpty {
-                if let l = TaskSignals.lastLaunch(store.feed(task.id), taskPort: AppStore.port(for: task.id)) {
+                if let l = TaskSignals.lastLaunch(taskId: task.id, store.feed(task.id), taskPort: AppStore.port(for: task.id)) {
                     HStack(alignment: .top, spacing: 6) {
                         Circle().stroke(Palette.faint).frame(width: 7, height: 7).padding(.top, 4)
                         VStack(alignment: .leading, spacing: 1) {

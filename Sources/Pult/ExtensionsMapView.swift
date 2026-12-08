@@ -4,7 +4,7 @@ import SwiftUI
 /// маркетплейсы → плагины и свои источники → что они дают (скилы, агенты, команды, MCP, хуки) → Claude Code / Codex.
 /// Толщина связи — сколько штук; клик по узлу — подсветка связей и состав внизу.
 struct ExtensionsMapView: View {
-    @EnvironmentObject var ext: ExtensionsModel
+    @Environment(ExtensionsModel.self) var ext
     @State private var selected: String?
 
     private let h: CGFloat = 50, gapX: CGFloat = 64, gapY: CGFloat = 8, pad: CGFloat = 24

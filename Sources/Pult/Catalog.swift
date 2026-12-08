@@ -76,7 +76,38 @@ enum Catalog {
 
     // MARK: - Roles
 
+    /// Роли зовутся из body экрана задачи: файлы перечитываю, только когда изменились (имена и время правки
+    /// harness-*.md), и проверяю это не чаще раза в 2 секунды.
+    private static let rolesLock = NSLock()
+    nonisolated(unsafe) private static var rolesCache: [String: (stamp: String, checked: Date, roles: [String: AgentRole])] = [:]
+    /// Растёт, когда роли перечитаны, — ключ для кэшей, где есть имена ролей.
+    nonisolated(unsafe) private(set) static var rolesVersion = 0
+
     static func roles(projectPath: String?) -> [String: AgentRole] {
+        let key = projectPath ?? ""
+        let now = Date()
+        if let c = rolesLock.withLock({ rolesCache[key] }), now.timeIntervalSince(c.checked) < 2 { return c.roles }
+        let stamp = harnessStamp(Paths.globalAgents) + "|" + (projectPath.map { harnessStamp($0 + "/.claude/agents") } ?? "")
+        if let c = rolesLock.withLock({ rolesCache[key] }), c.stamp == stamp {
+            rolesLock.withLock { rolesCache[key]?.checked = now }
+            return c.roles
+        }
+        let map = loadRoles(projectPath: projectPath)
+        rolesLock.withLock { rolesCache[key] = (stamp, now, map); rolesVersion += 1 }
+        return map
+    }
+
+    /// Имена и время правки файлов harness-*.md в папке — по ним видно, что роли надо перечитать.
+    private static func harnessStamp(_ dir: String) -> String {
+        let fm = FileManager.default
+        let names = ((try? fm.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasPrefix("harness-") && $0.hasSuffix(".md") }.sorted()
+        return names.map { n in
+            let t = (try? fm.attributesOfItem(atPath: dir + "/" + n)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "\(n)@\(t)"
+        }.joined(separator: ",")
+    }
+
+    private static func loadRoles(projectPath: String?) -> [String: AgentRole] {
         // роли — только из файлов агентов: главный список ~/.claude/agents/harness-*.md, поверх — проектные
         var map: [String: AgentRole] = [:]
         func overlay(_ dir: String, scope: String) {

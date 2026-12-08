@@ -12,7 +12,7 @@ struct RatingView: View {
 }
 
 struct RatingContent: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @Binding var openTask: Int?
     @AppStorage(AppStore.autoJudgeKey) private var autoJudge = true
     @State private var f = RatingFilter()

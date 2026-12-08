@@ -1,0 +1,127 @@
+import Foundation
+import AppKit
+
+/// Замер отклика: `Pult --perf-test` на копии данных (PULT_SUPPORT=копия, PULT_PERF_TASK=id).
+/// Открывает задачу и изображает ответ агента: 30 кусков текста в секунду, раз в 2 с — вызов инструмента,
+/// раз в 20 с — ответ закончен. Сторож из фонового потока каждые 10 мс проверяет, свободен ли главный поток,
+/// и в конце (PULT_PERF_SECONDS, по умолчанию 40) печатает подвисания и процессорное время.
+/// Фоновое (Linear, запросы из Slack, серверы, судья, автоназвания) в этом режиме не запускается — копия не трогает работу.
+enum PerfHarness {
+    static let on = CommandLine.arguments.contains("--perf-test")
+    static let env = ProcessInfo.processInfo.environment
+    static var openTask: Int? { on ? env["PULT_PERF_TASK"].flatMap(Int.init) : nil }
+    /// Сколько раз пересчитывались ключевые вью (только в замере) — видно, что именно перерисовывается.
+    nonisolated(unsafe) static var renders: [String: Int] = [:]
+    static func count(_ name: String) { if on { renders[name, default: 0] += 1 } }
+
+    private static let words = "Проверил компонент и нашёл, где ломается гидрация: **PurchaseWidget** монтируется дважды, потому что `useMediaQuery` на сервере отдаёт false, а на клиенте true. Исправление — один экземпляр и CSS-брейкпоинты вместо условного рендера.\n\n- первый пункт списка с `кодом`\n- второй пункт, чуть длиннее, чтобы переносился на новую строку в ленте\n\n| файл | строк |\n|---|---:|\n| widget.tsx | 120 |\n| page.tsx | 48 |\n\n".split(separator: " ").map(String.init)
+
+    @MainActor static func start(_ store: AppStore, open: @escaping (Int) -> Void) {
+        guard on, let id = openTask else { return }
+        if let b = ProcessTree.bsdInfo(getpid()) {
+            let started = Double(b.pbi_start_tvsec) + Double(b.pbi_start_tvusec) / 1e6
+            print(String(format: "PERF launch: %.0f мс от старта процесса до первого кадра", (Date().timeIntervalSince1970 - started) * 1000))
+        }
+        // сначала отдельно меряю открытие задачи (чтение ленты, первая раскладка), потом — стрим
+        let w = Watchdog()
+        w.start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            let t0 = Date()
+            open(id)
+            DispatchQueue.main.async {
+                let first = Date().timeIntervalSince(t0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    let r = w.stop(quiet: true)
+                    print(String(format: "PERF open: до первого кадра %.0f мс, худшее подвисание %.0f мс", first * 1000, r.max * 1000))
+                    run(store, id)
+                }
+            }
+        }
+    }
+
+    @MainActor private static func run(_ store: AppStore, _ id: Int) {
+        let seconds = Double(env["PULT_PERF_SECONDS"] ?? "") ?? 40
+        // окно всегда видно и одного размера: перекрытое окно macOS не рисует, и замер вышел бы заниженным
+        if let w = NSApp.windows.first(where: { $0.isVisible }) ?? NSApp.windows.first, let screen = NSScreen.main {
+            w.level = .floating
+            w.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 900 - 40, width: 1440, height: 900), display: true)
+            w.orderFrontRegardless()
+        }
+        let watchdog = Watchdog()
+        watchdog.start()
+        let cpu0 = cpuSeconds()
+        var tick = 0, w = 0
+        store.setActivity(id, "Думает")
+        Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                tick += 1
+                var chunk = ""
+                for _ in 0..<3 { chunk += words[w % words.count] + " "; w += 1 }
+                store.stream(id, role: "chat", chunk)
+                if tick % 60 == 0 {
+                    store.append(id, FeedEvent(kind: .tool, role: "chat", text: "$ rg -n useMediaQuery src/components #\(tick)"))
+                    store.setActivity(id, "$ rg -n useMediaQuery #\(tick)")
+                    store.breakStream(id)
+                }
+                if tick % 600 == 0 {
+                    let text = store.perfStreamText(id)
+                    store.perfEndStream(id)
+                    store.append(id, FeedEvent(kind: .chat, role: "chat", engine: "claude", model: "", text: text))
+                    store.setActivity(id, "Думает")
+                }
+                if let shot = env["PULT_PERF_SHOT"], tick == 30 * 12 || tick == 30 * 21 {   // снимок окна на 12-й и 21-й секунде
+                    // своё окно как на экране (cacheDisplay не видит содержимое ScrollView)
+                    if let w = NSApp.windows.first(where: { $0.isVisible }),
+                       let img = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(w.windowNumber), [.boundsIgnoreFraming, .bestResolution]) {
+                        try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shot + "-\(tick / 30)s.png"))
+                    }
+                }
+                if Double(tick) / 30 >= seconds {
+                    timer.invalidate()
+                    let cpu = cpuSeconds() - cpu0
+                    let r = watchdog.stop()
+                    print("PERF renders: " + renders.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + " feed=\(store.feed(id).count) streamActive=\(store.streamBox(AppStore.tkey(id, "")).active)")
+                    print(String(format: "PERF cpu=%.2fs over %.0fs (%.0f%%) hitches>50ms=%d >100ms=%d >250ms=%d max=%.0fms total-lag=%.0fms",
+                                 cpu, seconds, cpu / seconds * 100, r.over50, r.over100, r.over250, r.max * 1000, r.total * 1000))
+                    fflush(stdout)
+                    exit(0)
+                }
+            }
+        }
+    }
+
+    static func cpuSeconds() -> Double {
+        var u = rusage()
+        getrusage(RUSAGE_SELF, &u)
+        return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+    }
+
+    /// Пингует главный поток и меряет, через сколько он ответил.
+    final class Watchdog: @unchecked Sendable {
+        private var running = true
+        private let lock = NSLock()
+        private var lags: [Double] = []
+        private var at: [String] = []
+        private let t0 = Date()
+        func start() {
+            Thread.detachNewThread { [self] in
+                while lock.withLock({ running }) {
+                    let sent = Date()
+                    let sem = DispatchSemaphore(value: 0)
+                    DispatchQueue.main.async { sem.signal() }
+                    sem.wait()
+                    let lag = Date().timeIntervalSince(sent)
+                    if lag > 0.05 { lock.withLock { lags.append(lag); at.append(String(format: "%.1fs:%.0fms", sent.timeIntervalSince(t0), lag * 1000)) } }
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+            }
+        }
+        func stop(quiet: Bool = false) -> (over50: Int, over100: Int, over250: Int, max: Double, total: Double) {
+            lock.withLock {
+                running = false
+                if !quiet { print("PERF hitches at: " + at.joined(separator: " ")) }
+                return (lags.count, lags.filter { $0 > 0.1 }.count, lags.filter { $0 > 0.25 }.count, lags.max() ?? 0, lags.reduce(0, +))
+            }
+        }
+    }
+}

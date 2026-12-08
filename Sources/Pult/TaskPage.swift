@@ -3,7 +3,7 @@ import SwiftUI
 /// Страница задачи как в Jira: описание и общая лента «Активность» — переписка всех чатов, ответы агентов,
 /// оценки из обсуждений, комментарии и история (этапы, PR, системные отметки), у каждой записи — кто и в каком чате.
 struct TaskActivityPage: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     let task: TaskItem
     let template: FlowTemplate
     let roles: [String: AgentRole]

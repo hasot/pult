@@ -137,104 +137,157 @@ enum ProcessTree {
 }
 
 /// Периодически снимает CPU/RAM. Пульт — родитель агентов, поэтому дерево каждого агента известно.
+/// Обход всех процессов системы (сотни вызовов libproc) идёт в своей очереди; на главном потоке — только готовый результат.
 @MainActor
-final class ProcessMonitor: ObservableObject {
-    @Published private(set) var snapshot: [Int32: ProcInfo] = [:]
-    @Published private(set) var parents: [Int32: Int32] = [:]
-    @Published private(set) var history: [LoadSample] = []
+@Observable
+final class ProcessMonitor {
+    private(set) var snapshot: [Int32: ProcInfo] = [:]
+    private(set) var parents: [Int32: Int32] = [:]
+    private(set) var history: [LoadSample] = []
     /// Какие процессы чьи: задача → pid'ы (агенты с детьми, серверы, всё с cwd внутри worktree).
-    @Published private(set) var taskProcs: [Int: [Int32]] = [:]
+    private(set) var taskProcs: [Int: [Int32]] = [:]
     /// Store сообщает корни и worktree задач.
-    var attribution: (() -> [TaskRoots])?
-    private var cwdCache: [Int32: String] = [:]
-    private var lastCPU: [Int32: (UInt64, Date)] = [:]
-    private var timer: Timer?
-    private let timebase: Double = {
-        var tb = mach_timebase_info_data_t()
-        mach_timebase_info(&tb)
-        return Double(tb.numer) / Double(tb.denom)
-    }()
+    @ObservationIgnored var attribution: (() -> [TaskRoots])?
+    /// Дети каждого процесса — по последнему замеру, чтобы totals/tree не строили карту заново на каждый вызов из body.
+    @ObservationIgnored private var children: [Int32: [Int32]] = [:]
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var sampling = false
+    @ObservationIgnored private let sampler = Sampler()
+    private static let queue = DispatchQueue(label: "pult.monitor", qos: .utility)
+
+    struct Result {
+        let snapshot: [Int32: ProcInfo]
+        let parents: [Int32: Int32]
+        let children: [Int32: [Int32]]
+        let taskProcs: [Int: [Int32]]
+        let sample: LoadSample
+    }
+
+    /// Состояние между замерами (прошлые счётчики CPU, cwd процессов) — живёт только в очереди замера.
+    final class Sampler: @unchecked Sendable {
+        private var lastCPU: [Int32: (UInt64, Date)] = [:]
+        private var cwdCache: [Int32: String] = [:]
+        private let timebase: Double = {
+            var tb = mach_timebase_info_data_t()
+            mach_timebase_info(&tb)
+            return Double(tb.numer) / Double(tb.denom)
+        }()
+
+        func collect(roots: [TaskRoots]) -> Result {
+            let now = Date()
+            var snap: [Int32: ProcInfo] = [:]
+            var par: [Int32: Int32] = [:]
+            var cpuNow: [Int32: (UInt64, Date)] = [:]
+            let uid = getuid()
+            for pid in ProcessTree.allPids() {
+                guard let b = ProcessTree.bsdInfo(pid) else { continue }
+                par[pid] = Int32(b.pbi_ppid)
+                // подробности снимаем только у пользовательских процессов, чтобы не жечь CPU
+                guard b.pbi_uid == uid else { continue }
+                let t = ProcessTree.taskInfo(pid)
+                let total = (t?.pti_total_user ?? 0) + (t?.pti_total_system ?? 0)
+                var cpu = 0.0
+                if let (prev, at) = lastCPU[pid] {
+                    let dt = now.timeIntervalSince(at)
+                    if dt > 0, total >= prev {
+                        cpu = Double(total - prev) * timebase / 1e9 / dt * 100
+                    }
+                }
+                cpuNow[pid] = (total, now)
+                snap[pid] = ProcInfo(pid: pid, ppid: Int32(b.pbi_ppid), name: ProcessTree.name(pid),
+                                     path: "", cwd: "", rss: t?.pti_resident_size ?? 0, cpu: cpu,
+                                     started: Date(timeIntervalSince1970: TimeInterval(b.pbi_start_tvsec)),
+                                     tty: b.e_tdev != UInt32.max && b.e_tdev != 0)
+            }
+            lastCPU = cpuNow
+
+            // раскладываю процессы по задачам и пишу точку истории
+            let me = getpid()
+            cwdCache = cwdCache.filter { snap[$0.key] != nil }
+            var children: [Int32: [Int32]] = [:]
+            for (p, pp) in par { children[pp, default: []].append(p) }
+            func subtree(_ r: Int32) -> [Int32] {
+                var out = [r], i = 0
+                while i < out.count { out += children[out[i]] ?? []; i += 1 }
+                return out
+            }
+            var owner: [Int32: Int] = [:]
+            for tr in roots { for r in tr.roots where snap[r] != nil { for p in subtree(r) where owner[p] == nil { owner[p] = tr.taskId } } }
+            // всё, что работает внутри worktree задачи (dev-серверы, сироты), — тоже её; cwd читаю один раз на процесс
+            let trees = roots.filter { !$0.worktree.isEmpty }
+            if !trees.isEmpty {
+                for pid in snap.keys where owner[pid] == nil && pid != me {
+                    let cwd = cwdCache[pid] ?? { let c = ProcessTree.cwd(pid); cwdCache[pid] = c; return c }()
+                    guard !cwd.isEmpty, let tr = trees.first(where: { cwd == $0.worktree || cwd.hasPrefix($0.worktree + "/") }) else { continue }
+                    for p in subtree(pid) where owner[p] == nil { owner[p] = tr.taskId }
+                }
+            }
+            var byTask: [Int: [Int32]] = [:]
+            for (p, id) in owner { byTask[id, default: []].append(p) }
+            let pult = Set(owner.keys)
+            let mem = byTask.mapValues { $0.reduce(UInt64(0)) { $0 + (snap[$1]?.rss ?? 0) } }
+            let sample = LoadSample(at: now,
+                                    pultRSS: pult.reduce(0) { $0 + (snap[$1]?.rss ?? 0) } + (snap[me]?.rss ?? 0),
+                                    pultCPU: pult.reduce(0) { $0 + (snap[$1]?.cpu ?? 0) } + (snap[me]?.cpu ?? 0),
+                                    pultProcs: pult.count + 1, userProcs: snap.count,
+                                    sysUsed: SystemMemory.used(), swap: SystemMemory.swap(), byTask: mem)
+            return Result(snapshot: snap, parents: par, children: children, taskProcs: byTask, sample: sample)
+        }
+    }
 
     func start(interval: TimeInterval = 3) {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.sample() }
+            MainActor.assumeIsolated { self?.sampleInBackground() }
         }
-        sample()
+        sampleInBackground()
     }
 
-    func sample() {
-        let now = Date()
-        var snap: [Int32: ProcInfo] = [:]
-        var par: [Int32: Int32] = [:]
-        var cpuNow: [Int32: (UInt64, Date)] = [:]
-        for pid in ProcessTree.allPids() {
-            guard let b = ProcessTree.bsdInfo(pid) else { continue }
-            par[pid] = Int32(b.pbi_ppid)
-            // подробности снимаем только у пользовательских процессов, чтобы не жечь CPU
-            guard b.pbi_uid == getuid() else { continue }
-            let t = ProcessTree.taskInfo(pid)
-            let total = (t?.pti_total_user ?? 0) + (t?.pti_total_system ?? 0)
-            var cpu = 0.0
-            if let (prev, at) = lastCPU[pid] {
-                let dt = now.timeIntervalSince(at)
-                if dt > 0, total >= prev {
-                    cpu = Double(total - prev) * timebase / 1e9 / dt * 100
+    /// Плановый замер: сбор в очереди монитора, на главный поток — только результат.
+    private func sampleInBackground() {
+        guard !sampling else { return }   // прошлый замер ещё идёт — этот пропускаю
+        sampling = true
+        let roots = attribution?() ?? []
+        let sampler = self.sampler
+        Self.queue.async {
+            let r = sampler.collect(roots: roots)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.apply(r)
+                    self?.sampling = false
                 }
             }
-            cpuNow[pid] = (total, now)
-            snap[pid] = ProcInfo(pid: pid, ppid: Int32(b.pbi_ppid), name: ProcessTree.name(pid),
-                                 path: "", cwd: "", rss: t?.pti_resident_size ?? 0, cpu: cpu,
-                                 started: Date(timeIntervalSince1970: TimeInterval(b.pbi_start_tvsec)),
-                                 tty: b.e_tdev != UInt32.max && b.e_tdev != 0)
         }
-        lastCPU = cpuNow
-        snapshot = snap
-        parents = par
-        attribute(now: now)
     }
 
-    /// Раскладываю процессы по задачам и пишу точку истории.
-    private func attribute(now: Date) {
-        let me = getpid()
-        cwdCache = cwdCache.filter { snapshot[$0.key] != nil }
-        var children: [Int32: [Int32]] = [:]
-        for (p, pp) in parents { children[pp, default: []].append(p) }
-        func subtree(_ r: Int32) -> [Int32] {
-            var out = [r], i = 0
-            while i < out.count { out += children[out[i]] ?? []; i += 1 }
-            return out
-        }
-        var owner: [Int32: Int] = [:]
+    /// Замер сейчас и с ожиданием — когда нужно точное состояние (уборка процессов задачи).
+    func sample() {
         let roots = attribution?() ?? []
-        for tr in roots { for r in tr.roots where snapshot[r] != nil { for p in subtree(r) where owner[p] == nil { owner[p] = tr.taskId } } }
-        // всё, что работает внутри worktree задачи (dev-серверы, сироты), — тоже её; cwd читаю один раз на процесс
-        let trees = roots.filter { !$0.worktree.isEmpty }
-        if !trees.isEmpty {
-            for pid in snapshot.keys where owner[pid] == nil && pid != me {
-                let cwd = cwdCache[pid] ?? { let c = ProcessTree.cwd(pid); cwdCache[pid] = c; return c }()
-                guard !cwd.isEmpty, let tr = trees.first(where: { cwd == $0.worktree || cwd.hasPrefix($0.worktree + "/") }) else { continue }
-                for p in subtree(pid) where owner[p] == nil { owner[p] = tr.taskId }
-            }
-        }
-        var byTask: [Int: [Int32]] = [:]
-        for (p, id) in owner { byTask[id, default: []].append(p) }
-        taskProcs = byTask
-        let pult = Set(owner.keys)
-        let mem = byTask.mapValues { $0.reduce(UInt64(0)) { $0 + (snapshot[$1]?.rss ?? 0) } }
-        history.append(LoadSample(at: now,
-                                  pultRSS: pult.reduce(0) { $0 + (snapshot[$1]?.rss ?? 0) } + (snapshot[me]?.rss ?? 0),
-                                  pultCPU: pult.reduce(0) { $0 + (snapshot[$1]?.cpu ?? 0) } + (snapshot[me]?.cpu ?? 0),
-                                  pultProcs: pult.count + 1, userProcs: snapshot.count,
-                                  sysUsed: SystemMemory.used(), swap: SystemMemory.swap(), byTask: mem))
+        let sampler = self.sampler
+        apply(Self.queue.sync { sampler.collect(roots: roots) })
+    }
+
+    private func apply(_ r: Result) {
+        snapshot = r.snapshot
+        parents = r.parents
+        children = r.children
+        taskProcs = r.taskProcs
+        history.append(r.sample)
         if history.count > 600 { history.removeFirst(history.count - 600) }
     }
 
-    func subtree(_ root: Int32) -> [Int32] { [root] + ProcessTree.descendants(of: root, parents: parents) }
+    private func descendants(of root: Int32) -> [Int32] {
+        var out: [Int32] = [], stack = [root]
+        while let x = stack.popLast() {
+            for c in children[x] ?? [] { out.append(c); stack.append(c) }
+        }
+        return out
+    }
+
+    func subtree(_ root: Int32) -> [Int32] { [root] + descendants(of: root) }
 
     func tree(root: Int32) -> [ProcInfo] {
-        let ids = [root] + ProcessTree.descendants(of: root, parents: parents)
-        return ids.compactMap { snapshot[$0] }
+        ([root] + descendants(of: root)).compactMap { snapshot[$0] }
     }
 
     func totals(roots: [Int32]) -> (cpu: Double, rss: UInt64, count: Int) {

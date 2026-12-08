@@ -2,7 +2,7 @@ import SwiftUI
 
 /// «История»: все задачи-разработки — что было, чем кончилось, по дням. Клик — дело задачи.
 struct HistoryView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @Binding var openTask: Int?
     @State private var query = ""
     @State private var projectId: UUID?
@@ -66,7 +66,7 @@ struct HistoryView: View {
                     Text(p?.name ?? "")
                     if !t.branch.isEmpty { Text(t.branch).font(.system(size: 11, design: .monospaced)) }
                     if !t.decisions.isEmpty { Text("решений \(t.decisions.count)") }
-                    Text("\(store.feed(t.id).filter { $0.kind == .agent || $0.kind == .chat }.count) реплик")
+                    if let n = store.stats.replies[t.id] { Text("\(n) реплик") }   // из фоновой сводки, без чтения ленты
                 }.font(.system(size: 11)).foregroundStyle(Palette.faint)
             }
             Spacer()

@@ -3,8 +3,8 @@ import SwiftUI
 /// «Карта агентов»: как устроена система — задачи сейчас → флоу → роли-агенты (движок · модель) → движки и что к ним подключено.
 /// Всё из реальных файлов: флоу из templates/*.json, роли из ~/.claude/agents/harness-*.md, подключения — из Claude Code и Codex.
 struct AgentMapView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var ext: ExtensionsModel
+    @Environment(AppStore.self) var store
+    @Environment(ExtensionsModel.self) var ext
     @Binding var openTask: Int?
     @State private var selected: String?     // id флоу или роли
 

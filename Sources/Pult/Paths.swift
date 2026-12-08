@@ -4,13 +4,14 @@ enum Paths {
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
 
     /// PULT_SUPPORT — своя папка данных (тестовый экземпляр не трогает рабочий state.json).
-    static var support: URL {
+    /// Считается один раз: путь за время работы не меняется, а обращаются к нему на каждом событии ленты.
+    static let support: URL = {
         let env = ProcessInfo.processInfo.environment["PULT_SUPPORT"] ?? ""
         let u = !env.isEmpty ? URL(fileURLWithPath: env, isDirectory: true)
             : FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Pult", isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
-    }
+    }()
 
     static var state: URL { support.appendingPathComponent("state.json") }
     static var templates: URL { dir("templates") }
@@ -21,9 +22,14 @@ enum Paths {
 
     static func dir(_ name: String) -> URL {
         let u = support.appendingPathComponent(name, isDirectory: true)
-        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        // папку создаю один раз за запуск, а не на каждое обращение (events() зовётся на каждом событии ленты)
+        if createdLock.withLock({ created.insert(name).inserted }) {
+            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        }
         return u
     }
+    private static let createdLock = NSLock()
+    nonisolated(unsafe) private static var created: Set<String> = []
 
     /// Папка исходников Пульта, если он запущен из сборки (`.build/…/Pult`): ищу вверх `Package.swift` рядом с `bin/pult`.
     static let repoRoot: String? = {
@@ -96,6 +102,15 @@ extension String {
     var expandingTilde: String { (self as NSString).expandingTildeInPath }
 }
 
+/// Блокирующая работа (команды, git, разбор больших файлов) — в своём пуле потоков GCD, а не в кооперативном пуле
+/// Swift Concurrency: тот размером с число ядер, и пара зависших команд в `Task.detached` останавливала всю async-работу Пульта.
+enum Blocking {
+    static let queue = DispatchQueue(label: "pult.blocking", qos: .userInitiated, attributes: .concurrent)
+    static func run<T>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { c in queue.async { c.resume(returning: work()) } }
+    }
+}
+
 @discardableResult
 func shell(_ args: [String], cwd: String? = nil, env: [String: String] = [:]) -> (code: Int32, out: String) {
     let p = Process()
@@ -106,6 +121,9 @@ func shell(_ args: [String], cwd: String? = nil, env: [String: String] = [:]) ->
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = pipe
+    // stdin — /dev/null: иначе команда наследует терминал, из которого запущен Пульт, и при чтении из него
+    // получает SIGTTIN и останавливается навсегда (так висели `claude plugin list` и держали потоки)
+    p.standardInput = FileHandle.nullDevice
     do { try p.run() } catch { return (-1, error.localizedDescription) }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
@@ -118,13 +136,13 @@ enum UserEnv {
     static let shared: [String: String] = load()
 
     /// Окружение процесса + окружение шелла поверх (шелл главнее), PATH дополнен стандартными папками.
-    static var merged: [String: String] {
+    static let merged: [String: String] = {
         var env = ProcessInfo.processInfo.environment
         for (k, v) in shared where !["PWD", "OLDPWD", "SHLVL", "_"].contains(k) { env[k] = v }
         let extra = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = (env["PATH"].map { $0 + ":" } ?? "") + extra
         return env
-    }
+    }()
 
     private static func load() -> [String: String] {
         let shellPath = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"

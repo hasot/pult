@@ -128,10 +128,10 @@ enum Detect {
     static func installAdapters() async -> String? {
         let dir = Paths.support.appendingPathComponent("adapters").path
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        let r = await Task.detached {
+        let r = await Blocking.run {
             shell(["npm", "install", "--prefix", dir, "--no-fund", "--no-audit",
                    "@agentclientprotocol/claude-agent-acp", "@agentclientprotocol/codex-acp"], cwd: dir)
-        }.value
+        }
         return r.code == 0 ? nil : String(r.out.suffix(800))
     }
 }

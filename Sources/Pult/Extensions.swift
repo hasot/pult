@@ -61,18 +61,19 @@ struct HookInfo: Identifiable, Hashable {
 }
 
 @MainActor
-final class ExtensionsModel: ObservableObject {
-    @Published var plugins: [PluginInfo] = []
-    @Published var markets: [MarketInfo] = []
-    @Published var available: [AvailablePlugin] = []
-    @Published var userComponents: [ExtComponent] = []    // мои + проекты + Codex
-    @Published var mcp: [McpServerInfo] = []
-    @Published var hooks: [HookInfo] = []
-    @Published var alwaysOn: [String: Int] = [:]          // id плагина → токенов в каждой сессии
-    @Published var busy: Set<String> = []
-    @Published var log: String?
-    @Published var loading = false
-    @Published var checkingMcp = false
+@Observable
+final class ExtensionsModel {
+    var plugins: [PluginInfo] = []
+    var markets: [MarketInfo] = []
+    var available: [AvailablePlugin] = []
+    var userComponents: [ExtComponent] = []    // мои + проекты + Codex
+    var mcp: [McpServerInfo] = []
+    var hooks: [HookInfo] = []
+    var alwaysOn: [String: Int] = [:]          // id плагина → токенов в каждой сессии
+    var busy: Set<String> = []
+    var log: String?
+    var loading = false
+    var checkingMcp = false
 
     nonisolated private static let home = Paths.home
 
@@ -84,7 +85,7 @@ final class ExtensionsModel: ObservableObject {
         loading = true
         defer { loading = false }
         let paths = projects.map(\.path)
-        let r = await Task.detached { Self.scan(projectPaths: paths) }.value
+        let r = await Blocking.run { Self.scan(projectPaths: paths) }
         plugins = r.plugins; markets = r.markets; available = r.available
         userComponents = r.components; mcp = r.mcp; hooks = r.hooks
         Task { await loadCosts() }
@@ -94,7 +95,7 @@ final class ExtensionsModel: ObservableObject {
     private func loadCosts() async {
         for p in plugins where p.enabled && alwaysOn[p.id] == nil {
             let id = p.id
-            let out = await Task.detached { shell(["claude", "plugin", "details", id]).out }.value
+            let out = await Blocking.run { shell(["claude", "plugin", "details", id]).out }
             if let r = out.range(of: #"Always-on:\s+~?[\d,.]+k?"#, options: .regularExpression) {
                 let m = String(out[r]).replacingOccurrences(of: ",", with: "")
                 let num = Double(m.replacingOccurrences(of: #"[^\d.]"#, with: "", options: .regularExpression)) ?? 0
@@ -107,7 +108,7 @@ final class ExtensionsModel: ObservableObject {
 
     func run(_ key: String, _ args: [String], projects: [Project]) async {
         busy.insert(key)
-        let r = await Task.detached { shell(["claude"] + args, cwd: Paths.home) }.value
+        let r = await Blocking.run { shell(["claude"] + args, cwd: Paths.home) }
         busy.remove(key)
         let tail = r.out.split(separator: "\n").suffix(3).joined(separator: "\n")
         log = (r.code == 0 ? "✓ " : "⚠︎ ") + "claude " + args.joined(separator: " ") + (tail.isEmpty ? "" : "\n" + tail)
@@ -124,7 +125,7 @@ final class ExtensionsModel: ObservableObject {
     /// Проверка MCP: `claude mcp list` поднимает каждый сервер и говорит, подключился ли.
     func checkMcp() async {
         checkingMcp = true
-        let out = await Task.detached { shell(["claude", "mcp", "list"], cwd: Paths.home).out }.value
+        let out = await Blocking.run { shell(["claude", "mcp", "list"], cwd: Paths.home).out }
         checkingMcp = false
         var st: [String: String] = [:]
         for line in out.split(separator: "\n") {

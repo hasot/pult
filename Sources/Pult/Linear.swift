@@ -65,22 +65,23 @@ private struct LinearCache: Codable {
 
 /// Синхронизация Linear → Пульт: GraphQL API, личный ключ в Связке ключей, опрос раз в 3 минуты.
 @MainActor
-final class LinearSync: ObservableObject {
-    @Published var viewer = ""
-    @Published var teams: [LinearTeam] = []
-    @Published var issues: [LinearIssue] = []
-    @Published var notes: [String: String] = [:]
-    @Published var lastSync: Date?
-    @Published var error: String?
-    @Published var syncing = false
-    @Published var hasKey = false
+@Observable
+final class LinearSync {
+    var viewer = ""
+    var teams: [LinearTeam] = []
+    var issues: [LinearIssue] = []
+    var notes: [String: String] = [:]
+    var lastSync: Date?
+    var error: String?
+    var syncing = false
+    var hasKey = false
     /// Откуда взят ключ: своя запись Пульта в Связке ключей или LINEAR_API_KEY из шелла (как у linear-cli).
-    @Published var keySource = ""
+    var keySource = ""
 
-    var onSynced: (() -> Void)?
+    @ObservationIgnored var onSynced: (() -> Void)?
     static let interval: TimeInterval = 180
     private static let keychainService = "pult-linear-api-key"
-    private var timer: Timer?
+    @ObservationIgnored private var timer: Timer?
     private var cacheFile: URL { Paths.support.appendingPathComponent("linear.json") }
 
     init() {
@@ -190,8 +191,8 @@ final class LinearSync: ObservableObject {
     """
 
     /// Задачи, к которым привязаны задачи Пульта, но не назначенные на меня (вставлены ссылкой) — тоже повторяем.
-    @Published var linked: [LinearIssue] = []
-    var linkedIds: (() -> [String])?
+    var linked: [LinearIssue] = []
+    @ObservationIgnored var linkedIds: (() -> [String])?
 
     private func fetchByIds(_ key: String, _ ids: [String]) async throws -> [LinearIssue] {
         guard !ids.isEmpty else { return [] }

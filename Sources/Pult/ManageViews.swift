@@ -5,7 +5,7 @@ import SwiftUI
 // MARK: - Агенты
 
 struct AgentsView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @State private var projectId: UUID?
     @State private var selected: AgentRole?
 
@@ -89,7 +89,7 @@ struct AgentsView: View {
 // MARK: - Флоу-шаблоны
 
 struct TemplatesView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -139,7 +139,7 @@ struct TemplatesView: View {
 // MARK: - Память и настройки
 
 struct MemoryView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @State private var projectId: UUID?
     @State private var shown: String?
 
@@ -226,10 +226,10 @@ struct MemoryView: View {
 // MARK: - Фоновые службы
 
 struct ServicesView: View {
-    @EnvironmentObject var services: ServicesModel
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var linear: LinearSync
-    @EnvironmentObject var requests: RequestsSync
+    @Environment(ServicesModel.self) var services
+    @Environment(AppStore.self) var store
+    @Environment(LinearSync.self) var linear
+    @Environment(RequestsSync.self) var requests
     @State private var showLinks = false
     @State private var showKey = false
     private static let rel: RelativeDateTimeFormatter = { let f = RelativeDateTimeFormatter(); f.locale = Locale(identifier: "ru"); return f }()

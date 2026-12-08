@@ -4,14 +4,15 @@ import AppKit
 /// Настройщик: нейросеть сама смотрит, что есть на Маке (`pult scan`), предлагает проекты и настройки,
 /// спрашивает и применяет согласованное командами `pult project …` / `pult config …`.
 @MainActor
-final class SetupChat: ObservableObject {
+@Observable
+final class SetupChat {
     struct Msg: Identifiable { let id = UUID(); let mine: Bool; let text: String }
-    @Published var msgs: [Msg] = []
-    @Published var streaming = ""
-    @Published var activity: String?
-    @Published var error: String?
-    @Published private(set) var engine: Engine?
-    private var session: AgentSession?
+    var msgs: [Msg] = []
+    var streaming = ""
+    var activity: String?
+    var error: String?
+    private(set) var engine: Engine?
+    @ObservationIgnored private var session: AgentSession?
 
     var busy: Bool { activity != nil }
 
@@ -104,9 +105,9 @@ final class SetupChat: ObservableObject {
 
 /// Мастер первого запуска: что есть на Маке → настройщик-нейросеть находит проекты и спрашивает, что добавить.
 struct SetupView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     var finish: () -> Void
-    @StateObject private var chat = SetupChat()
+    @State private var chat = SetupChat()
     @State private var tools: [Detect.Tool] = []
     @State private var installing = false
     @State private var installError: String?
@@ -208,7 +209,7 @@ struct SetupView: View {
 
 /// Переписка с настройщиком.
 struct SetupChatView: View {
-    @ObservedObject var chat: SetupChat
+    var chat: SetupChat
     var done: () -> Void
     @State private var input = ""
 
@@ -268,7 +269,7 @@ struct SetupChatView: View {
 
 /// «Настройки Пульта»: пути и интеграции. То же меняет агент командой `pult config set …`.
 struct SettingsView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @State private var showSetup = false
 
     var body: some View {
@@ -293,7 +294,7 @@ struct SettingsView: View {
             }.padding(28).frame(maxWidth: 860, alignment: .leading)
         }
         .sheet(isPresented: $showSetup) {
-            SetupView(finish: { showSetup = false }).environmentObject(store).frame(width: 900, height: 680)
+            SetupView(finish: { showSetup = false }).environment(store).frame(width: 900, height: 680)
         }
     }
 

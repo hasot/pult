@@ -44,7 +44,7 @@ struct FlowRow: Layout {
 
 /// Ввод личного API-ключа Linear.
 struct LinearKeyForm: View {
-    @EnvironmentObject var linear: LinearSync
+    @Environment(LinearSync.self) var linear
     @State private var key = ""
     var onDone: (() -> Void)? = nil
 
@@ -87,8 +87,8 @@ struct LinearKeySheet: View {
 
 /// Какая команда Linear — какой проект Пульта. Доска связанного проекта становится зеркалом команды.
 struct LinearLinksSheet: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var linear: LinearSync
+    @Environment(AppStore.self) var store
+    @Environment(LinearSync.self) var linear
     @Environment(\.dismiss) var dismiss
 
     var body: some View {

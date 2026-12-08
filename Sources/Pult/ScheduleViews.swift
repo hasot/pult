@@ -3,8 +3,8 @@ import SwiftUI
 /// Экран «Расписание»: что Пульт запускает сам и когда, история запусков; ниже — что работает прямо сейчас
 /// (задачи Пульта, судья, ретро, мои фоновые службы launchd).
 struct SchedulesView: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var services: ServicesModel
+    @Environment(AppStore.self) var store
+    @Environment(ServicesModel.self) var services
     @Binding var openTask: Int?
     @Binding var screen: Screen
     @State private var editing: PultSchedule?
@@ -170,7 +170,7 @@ extension AppStore {
 
 /// Новое расписание или правка: что запускать и когда.
 struct ScheduleEditor: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @Environment(\.dismiss) private var dismiss
     @State var schedule: PultSchedule
     let save: (PultSchedule) -> Void

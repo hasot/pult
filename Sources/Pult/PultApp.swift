@@ -3,7 +3,7 @@ import AppKit
 
 @main
 struct PultApp: App {
-    @StateObject private var store = AppStore()
+    @State private var store = AppStore()
 
     init() {
         if CommandLine.arguments.contains("--acp-test") {
@@ -26,7 +26,7 @@ struct PultApp: App {
                 guard let out = env["PULT_OUT"], let d = docs.first(where: { $0.file == env["PULT_RETRO"] }) ?? docs.first,
                       let text = try? String(contentsOfFile: d.path, encoding: .utf8) else { print("PULT_RETRO/PULT_OUT?"); exit(1) }
                 let v = RetroDocView(doc: d, text: text, data: st.loadRetroData(d))
-                    .padding(24).frame(width: 1100).background(Palette.bg).environmentObject(st).environment(\.colorScheme, .dark)
+                    .padding(24).frame(width: 1100).background(Palette.bg).environment(st).environment(\.colorScheme, .dark)
                 let r = ImageRenderer(content: v)
                 r.scale = 1.5
                 if let img = r.nsImage, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
@@ -44,7 +44,7 @@ struct PultApp: App {
                     RatingContent(openTask: .constant(nil)).frame(width: 1200)
                     TaskScoresPanel(task: t).frame(width: 360)
                     if let md = env["PULT_MD"].flatMap({ try? String(contentsOfFile: $0, encoding: .utf8) }) { MarkdownText(text: md).frame(width: env["PULT_MDW"].flatMap(Double.init).map { CGFloat($0) } ?? 900) }
-                }.padding(20).background(Palette.bg).environmentObject(st).environment(\.colorScheme, .dark)
+                }.padding(20).background(Palette.bg).environment(st).environment(\.colorScheme, .dark)
                 let r = ImageRenderer(content: v)
                 r.scale = 2
                 if let img = r.nsImage, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
@@ -152,13 +152,13 @@ struct PultApp: App {
     var body: some Scene {
         WindowGroup("Пульт") {
             RootView()
-                .environmentObject(store)
-                .environmentObject(store.monitor)
-                .environmentObject(store.services)
-                .environmentObject(store.linear)
-                .environmentObject(store.requests)
-                .environmentObject(store.ext)
-                .environmentObject(store.signals)
+                .environment(store)
+                .environment(store.monitor)
+                .environment(store.services)
+                .environment(store.linear)
+                .environment(store.requests)
+                .environment(store.ext)
+                .environment(store.signals)
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 860, minHeight: 600)
         }
@@ -212,7 +212,7 @@ enum Screen: Hashable {
 }
 
 struct RootView: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @State private var screen: Screen = .home
     @State private var openTask: Int?
     @AppStorage(LayoutKeys.sidebarWidth) private var sidebarWidth = 272.0
@@ -264,6 +264,7 @@ struct RootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Palette.bg)
         }
+        .onAppear { PerfHarness.start(store) { openTask = $0 } }
         .background(Palette.bg)
         .foregroundStyle(Palette.text)
         .overlay(alignment: .bottom) {
@@ -279,15 +280,13 @@ struct RootView: View {
 }
 
 struct Sidebar: View {
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var monitor: ProcessMonitor
-    @EnvironmentObject var services: ServicesModel
-    @EnvironmentObject var linear: LinearSync
+    @Environment(AppStore.self) var store
+    @Environment(ServicesModel.self) var services
+    @Environment(LinearSync.self) var linear
     @Binding var screen: Screen
     @Binding var openTask: Int?
 
     @AppStorage("pult.collapsedProjects") private var collapsedRaw = ""
-    @State private var serverPolicy = ServerPolicy()
     @AppStorage(BoardLayout.key) private var boardsRaw = ""
     @AppStorage(LayoutKeys.sidebarHidden) private var sidebarHidden = false
     @State private var hoveredChat: Int?
@@ -315,6 +314,7 @@ struct Sidebar: View {
     }
 
     var body: some View {
+        let _ = PerfHarness.count("sidebar")
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text("Пульт").font(.system(size: 15, weight: .bold))
@@ -368,7 +368,7 @@ struct Sidebar: View {
                          dot: linear.error != nil ? Palette.danger : (services.items.contains { $0.mine && $0.loaded } ? Palette.done : Palette.faint))
                 }
             }
-            load.padding(.top, 8)
+            SidebarLoad(screen: $screen, openTask: $openTask).padding(.top, 8)
         }
         .padding(10)
         .frame(maxWidth: .infinity)
@@ -621,8 +621,7 @@ struct Sidebar: View {
                 Spacer(minLength: 0)
                 if hoveredChat == t.id {
                     Button {
-                        let d = store.dirtyFiles(t.id)
-                        if d.isEmpty { store.archive(t.id); if openTask == t.id { openTask = nil } } else { confirmArchive = (t.id, d) }
+                        store.archiveAsking(t.id, ask: { confirmArchive = (t.id, $0) }, done: { if openTask == t.id { openTask = nil } })
                     } label: {
                         Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18)
                             .background(Color(hex: 0x3A3F47), in: RoundedRectangle(cornerRadius: 4))
@@ -645,60 +644,11 @@ struct Sidebar: View {
                 if !store.closeAllChats(t.id) { closedChatsNote = store.chatBusy(t.id) ? "Агент сейчас работает — дождись или останови" : "Открытых чатов нет" }
             }
             Button("Закрыть задачу (удалить worktree, оставить историю)") {
-                let d = store.dirtyFiles(t.id)
-                if d.isEmpty { store.archive(t.id); if openTask == t.id { openTask = nil } } else { confirmArchive = (t.id, d) }
+                store.archiveAsking(t.id, ask: { confirmArchive = (t.id, $0) }, done: { if openTask == t.id { openTask = nil } })
             }
         }
     }
 
-    private var load: some View {
-        let roots = store.liveAgents.map(\.pid)
-        let t = monitor.totals(roots: roots)
-        let me = monitor.pultSelf
-        return VStack(alignment: .leading, spacing: 6) {
-            Button { screen = .processes; openTask = nil } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack { SectionTitle(text: "Нагрузка"); Spacer(); Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.faint) }
-                    row("агенты", String(format: "%.0f%% · %@", t.cpu, formatBytes(t.rss)))
-                    row("сам Пульт", String(format: "%.1f%% · %@", me.cpu, formatBytes(me.rss)))
-                    row("агентов", "\(store.liveAgents.count)")
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).help("Подробно: графики, процессы каждой задачи, убить лишнее")
-            serversRow
-        }
-        .padding(12).background(Palette.card, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.border))
-    }
-
-    /// Серверы задач: сколько поднято и настройки «один сервер на задачу».
-    private var serversRow: some View {
-        let n = store.signals.servers.values.filter { !$0.isEmpty }.count
-        return Menu {
-            Toggle("Один сервер на задачу — агенты берут общий у Пульта", isOn: Binding(
-                get: { serverPolicy.enabled }, set: { serverPolicy.enabled = $0; serverPolicy.save() }))
-            Picker("Одновременно серверов", selection: Binding(get: { serverPolicy.max }, set: { serverPolicy.max = $0; serverPolicy.save() })) {
-                ForEach(1...4, id: \.self) { Text("\($0)").tag($0) }
-            }
-            Picker("Гасить при простое", selection: Binding(get: { serverPolicy.idleMinutes }, set: { serverPolicy.idleMinutes = $0; serverPolicy.save() })) {
-                ForEach([10, 20, 30, 60], id: \.self) { Text("через \($0) мин").tag($0) }
-                Text("не гасить").tag(0)
-            }
-        } label: {
-            HStack {
-                Text("серверы").foregroundStyle(Palette.muted)
-                Image(systemName: "gearshape").font(.system(size: 9)).foregroundStyle(Palette.faint)
-                Spacer()
-                Text(serverPolicy.enabled ? "\(n) из \(serverPolicy.max)" : "\(n) · свои у агентов")
-            }.font(.system(size: 11, design: .monospaced)).contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden)
-        .help("Один dev-сервер на задачу, общий для всех её чатов: лимит одновременно и гашение при простое")
-        .onAppear { serverPolicy = ServerPolicy.load() }
-    }
-
-    private func row(_ a: String, _ b: String) -> some View {
-        HStack { Text(a).foregroundStyle(Palette.muted); Spacer(); Text(b) }.font(.system(size: 11, design: .monospaced))
-    }
 
     /// Доски по структуре сайдбара: папка — одна общая доска (или по доске на проект, или никакой), проект вне папки — своя.
     /// Что где — настраивается правым кликом по папке, проекту или доске.
@@ -820,9 +770,68 @@ struct Sidebar: View {
     }
 }
 
+/// Низ сайдбара: нагрузка агентов и Пульта, серверы задач. Отдельная вью — замер процессов раз в 3 с
+/// перерисовывает только её, а не весь сайдбар с деревом проектов.
+struct SidebarLoad: View {
+    @Environment(AppStore.self) var store
+    @Environment(ProcessMonitor.self) var monitor
+    @Binding var screen: Screen
+    @Binding var openTask: Int?
+    @State private var serverPolicy = ServerPolicy()
+
+    var body: some View {
+        let roots = store.liveAgents.map(\.pid)
+        let t = monitor.totals(roots: roots)
+        let me = monitor.pultSelf
+        return VStack(alignment: .leading, spacing: 6) {
+            Button { screen = .processes; openTask = nil } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack { SectionTitle(text: "Нагрузка"); Spacer(); Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.faint) }
+                    row("агенты", String(format: "%.0f%% · %@", t.cpu, formatBytes(t.rss)))
+                    row("сам Пульт", String(format: "%.1f%% · %@", me.cpu, formatBytes(me.rss)))
+                    row("агентов", "\(store.liveAgents.count)")
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).help("Подробно: графики, процессы каждой задачи, убить лишнее")
+            serversRow
+        }
+        .padding(12).background(Palette.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.border))
+    }
+
+    /// Серверы задач: сколько поднято и настройки «один сервер на задачу».
+    private var serversRow: some View {
+        let n = store.signals.servers.values.filter { !$0.isEmpty }.count
+        return Menu {
+            Toggle("Один сервер на задачу — агенты берут общий у Пульта", isOn: Binding(
+                get: { serverPolicy.enabled }, set: { serverPolicy.enabled = $0; serverPolicy.save() }))
+            Picker("Одновременно серверов", selection: Binding(get: { serverPolicy.max }, set: { serverPolicy.max = $0; serverPolicy.save() })) {
+                ForEach(1...4, id: \.self) { Text("\($0)").tag($0) }
+            }
+            Picker("Гасить при простое", selection: Binding(get: { serverPolicy.idleMinutes }, set: { serverPolicy.idleMinutes = $0; serverPolicy.save() })) {
+                ForEach([10, 20, 30, 60], id: \.self) { Text("через \($0) мин").tag($0) }
+                Text("не гасить").tag(0)
+            }
+        } label: {
+            HStack {
+                Text("серверы").foregroundStyle(Palette.muted)
+                Image(systemName: "gearshape").font(.system(size: 9)).foregroundStyle(Palette.faint)
+                Spacer()
+                Text(serverPolicy.enabled ? "\(n) из \(serverPolicy.max)" : "\(n) · свои у агентов")
+            }.font(.system(size: 11, design: .monospaced)).contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .help("Один dev-сервер на задачу, общий для всех её чатов: лимит одновременно и гашение при простое")
+        .onAppear { serverPolicy = ServerPolicy.load() }
+    }
+
+    private func row(_ a: String, _ b: String) -> some View {
+        HStack { Text(a).foregroundStyle(Palette.muted); Spacer(); Text(b) }.font(.system(size: 11, design: .monospaced))
+    }
+}
+
 /// Левая панель, свёрнутая в полоску иконок: главное остаётся под рукой.
 struct SidebarRail: View {
-    @EnvironmentObject var store: AppStore
+    @Environment(AppStore.self) var store
     @Binding var screen: Screen
     @Binding var openTask: Int?
     @AppStorage(LayoutKeys.sidebarHidden) private var sidebarHidden = false
