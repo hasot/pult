@@ -53,6 +53,38 @@ struct PultApp: App {
                 exit(0)
             }
         }
+        if CommandLine.arguments.contains("--render-task") {   // лента задачи и идущий ответ без окна (PULT_SUPPORT=копия, PULT_TASK, PULT_OUT — префикс файлов)
+            Task { @MainActor in
+                let st = AppStore()
+                let env = ProcessInfo.processInfo.environment
+                guard let id = env["PULT_TASK"].flatMap(Int.init), let t = st.task(id), let out = env["PULT_OUT"] else { print("PULT_TASK/PULT_OUT?"); exit(1) }
+                await st.preloadFeeds([id])
+                let roles = st.roles(for: t)
+                let box = st.streamBox(AppStore.tkey(id, ""))
+                @MainActor func shot(_ name: String) {
+                    let v = VStack(alignment: .leading, spacing: 14) {
+                        ForEach(st.feed(id).suffix(6)) { e in FeedRow(event: e, roles: roles).equatable() }
+                        if box.active { StreamingMessage(box: box, name: "Чат") {} }
+                    }.padding(20).frame(width: 900).background(Palette.bg).environment(st).environment(\.colorScheme, .dark)
+                    let r = ImageRenderer(content: v)
+                    r.scale = 1.5
+                    if let img = r.nsImage, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: out + "-\(name).png")); print("ok", out + "-\(name).png", "stream", box.text.count)
+                    } else { print("render failed", name) }
+                }
+                shot("feed")
+                // ответ идёт: куски текста как от агента, стрим сливается в StreamBox раз в ~66 мс
+                let words = "Проверил компонент: **PurchaseWidget** монтируется дважды, потому что `useMediaQuery` на сервере отдаёт false.\n\n- первый пункт с `кодом`\n- второй пункт\n\n| файл | строк |\n|---|---:|\n| widget.tsx | 120 |\n".split(separator: " ")
+                for (i, w) in words.enumerated() {
+                    st.stream(id, role: "chat", String(w) + " ")
+                    try? await Task.sleep(nanoseconds: 33_000_000)
+                    if i == words.count / 3 { try? await Task.sleep(nanoseconds: 150_000_000); shot("stream1") }
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                shot("stream2")
+                exit(0)
+            }
+        }
         if CommandLine.arguments.contains("--setup-test") {   // настройщик без окна (PULT_SUPPORT=пустая папка, PULT_ANSWER — ответ пользователя)
             Task { @MainActor in
                 let st = AppStore()   // разбирает входящие: туда приходят `pult project add`
