@@ -81,7 +81,8 @@ enum PerfHarness {
         } } }
     }
 
-    /// PULT_PERF_INTERACT=1: события прямо в окно (мышь не двигается) — колесо над текстом ответа листает ленту, протяжка выделяет текст.
+    /// PULT_PERF_INTERACT=1: события прямо в окно (мышь не двигается) — клик попадает в текст ответа, протяжка выделяет,
+    /// выделенное копируется (в отдельный буфер), колесо над текстом листает ленту.
     @MainActor private static func interact() {
         guard let w = NSApp.windows.first(where: { $0.isVisible }), let root = w.contentView else { return print("INTERACT нет окна") }
         func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
@@ -105,6 +106,12 @@ enum PerfHarness {
         if let d = mouse(.leftMouseDragged, b), let u = mouse(.leftMouseUp, b) { NSApp.postEvent(d, atStart: false); NSApp.postEvent(u, atStart: false) }
         if let down = mouse(.leftMouseDown, a) { tv.mouseDown(with: down) }   // окно замера не ключевое — первый клик через окно NSTextView не берёт
         print("INTERACT протяжка мышью: выделено \(tv.selectedRange().length) знаков из \(tv.textStorage?.length ?? 0)")
+        // копирование — в отдельный буфер, не в общий
+        let pb = NSPasteboard(name: NSPasteboard.Name("pult-perf-interact"))
+        pb.clearContents()
+        let copied = tv.writeSelection(to: pb, types: tv.writablePasteboardTypes)   // как ⌘C
+        print("INTERACT копирование: \(copied ? "ок" : "нет"), \(pb.string(forType: .string)?.count ?? 0) знаков")
+        pb.releaseGlobally()
         let y0 = scroll?.contentView.bounds.origin.y ?? -1
         let p = tv.convert(NSPoint(x: vis.midX, y: vis.midY), to: nil)
         if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 120, wheel2: 0, wheel3: 0) {
