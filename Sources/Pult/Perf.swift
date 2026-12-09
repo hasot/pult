@@ -53,7 +53,12 @@ enum PerfHarness {
             }
             poll()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (Double(env["PULT_PERF_OPEN_AT"] ?? "") ?? 1)) { MainActor.assumeIsolated { whenGo {   // PULT_PERF_OPEN_AT=3 — после прогрева лент
+        // PULT_PERF_PRE=173,-1: сначала открыть эти задачи (-1 — назад на главный экран) (по секунде на каждую) — замер перехода между задачами, а не первого открытия после запуска
+        let pre = (env["PULT_PERF_PRE"] ?? "").split(separator: ",").compactMap { Int($0) }
+        for (i, p) in pre.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (Double(env["PULT_PERF_OPEN_AT"] ?? "") ?? 1) + Double(i)) { MainActor.assumeIsolated { open(p) } }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (Double(env["PULT_PERF_OPEN_AT"] ?? "") ?? 1) + Double(pre.count)) { MainActor.assumeIsolated { whenGo {   // PULT_PERF_OPEN_AT=3 — после прогрева лент
             w.start()   // с момента открытия: подвисания запуска в замер открытия не попадают
             let t0 = Date()
             open(id)
