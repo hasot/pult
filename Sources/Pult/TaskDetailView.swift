@@ -18,8 +18,9 @@ struct TaskDetailView: View {
     static let feedPage = 40
     /// Страница задачи (как в Jira) вместо чатов; с доски открывается она.
     @State private var page = false
-    /// Правая колонка строится кадром позже ленты: открытая задача показывает ленту на ~35 мс раньше.
-    @State private var sideReady = false
+    /// Открытие в два кадра: сначала шапка и лента (за ними задачу и открывают), следующим — поле ввода и правая колонка.
+    /// Целиком экран SwiftUI строит одним блоком 100–150 мс; так ни один кадр не дольше ~100 мс, лента видна сразу.
+    @State private var restReady = false
     @State private var confirmRemove: [String]? = nil
     @State private var editingTitle = false
     @State private var attachments: [URL] = []
@@ -56,13 +57,13 @@ struct TaskDetailView: View {
                     VStack(spacing: 0) {
                         feedColumn(t, tpl, roles)
                         Divider().overlay(Palette.border)
-                        composer(t)
+                        if restReady { composer(t) } else { Color.clear.frame(height: 96) }
                     }.frame(maxWidth: .infinity)
                     }
                     if !inspectorHidden {
                         ResizeHandle(width: $inspectorWidth, range: 280...720, grows: -1)
                         Group {
-                            if sideReady { sideColumn(t, tpl, roles) } else { Color.clear }
+                            if restReady { sideColumn(t, tpl, roles) } else { Color.clear }
                         }
                         .frame(width: inspectorWidth)
                         .transition(.move(edge: .trailing))
@@ -74,12 +75,12 @@ struct TaskDetailView: View {
                 store.markSeen(t.id)
                 loadModel(t, thread)
                 restoreView(t)
-                deferSide()
+                deferRest()
             }
             .onChange(of: taskId) { _, id in
                 shown = Self.feedPage
                 if let nt = store.task(id) { restoreView(nt) }
-                deferSide()
+                deferRest()
             }
             .onChange(of: page) { _, p in store.rememberView(taskId, thread: thread, page: p) }
             .onChange(of: t.threads?.count) { _, _ in if thread.isEmpty, let th = teamThread(t) { thread = th } }
@@ -99,10 +100,10 @@ struct TaskDetailView: View {
         }
     }
 
-    /// Сначала кадр с лентой, правая колонка — следующим проходом главного цикла (после отрисовки первого кадра).
-    private func deferSide() {
-        sideReady = false
-        DispatchQueue.main.async { sideReady = true }
+    /// Поле ввода и правая колонка — следующим проходом главного цикла, то есть после того, как кадр с лентой отрисован.
+    private func deferRest() {
+        restReady = false
+        DispatchQueue.main.async { restReady = true }
     }
 
     /// Флоу «Команда»: работа идёт во вкладке обсуждения — открываем сразу её.
