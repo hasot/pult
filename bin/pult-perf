@@ -1,0 +1,39 @@
+#!/bin/bash
+# Замер отклика Пульта, не мешая работе: bin/pult-perf [задачи...] [-n прогонов] [-s секунд стрима]
+#   bin/pult-perf 227 173 -n 5
+# Отдельная сборка (.build/perf — живой Пульт не перезапускается), копия данных (живые не трогаются),
+# окно замера прозрачное, сквозь него кликается, фокус не забирает, стоит на экране без курсора.
+# Печатает каждый прогон и медианы: открытие задачи (худший кадр) и стрим ответа (CPU, подвисания).
+set -e
+cd "$(dirname "$0")/.."
+RUNS=5; SECS=1; TASKS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) RUNS=$2; shift 2 ;;
+    -s) SECS=$2; shift 2 ;;
+    *) TASKS+=("$1"); shift ;;
+  esac
+done
+SRC="$HOME/Library/Application Support/Pult"
+[ ${#TASKS[@]} -gt 0 ] || TASKS=($(python3 -c "
+import json; s=json.load(open('$SRC/state.json'))
+print(' '.join(str(t['id']) for t in sorted(s['tasks'], key=lambda t: -len(open('$SRC/tasks/%d/events.jsonl' % t['id']).read()) if __import__('os').path.exists('$SRC/tasks/%d/events.jsonl' % t['id']) else 0)[:3]))"))
+echo "сборка (.build/perf)…"
+swift build -c release --scratch-path .build/perf 2>&1 | grep -E "error|Build complete" || true
+BIN=.build/perf/release/Pult
+W=$(mktemp -d /tmp/pult-perf.XXXXXX)
+trap 'rm -rf "$W"' EXIT
+rsync -a --exclude 'tasks/*/attachments' --exclude '*.lock' --exclude '*.log' "$SRC/" "$W/snap/"
+for t in "${TASKS[@]}"; do
+  worst=(); cpu=()
+  for i in $(seq 1 "$RUNS"); do
+    rm -rf "$W/run"; cp -R "$W/snap" "$W/run"
+    out=$(PULT_SUPPORT="$W/run" PULT_PERF_TASK=$t PULT_PERF_SECONDS=$SECS PULT_PERF_OPEN_AT=3 PULT_PERF_STEALTH=1 "$BIN" --perf-test 2>&1)
+    o=$(echo "$out" | grep "PERF open" | sed 's/PERF open: //'); c=$(echo "$out" | grep "PERF cpu" | sed 's/PERF //')
+    echo "#$t прогон $i: $o | $c"
+    worst+=($(echo "$o" | sed -E 's/.*худшее подвисание ([0-9]+).*/\1/'))
+    cpu+=($(echo "$c" | sed -E 's/cpu=([0-9.]+)s.*/\1/'))
+  done
+  med() { printf '%s\n' "$@" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
+  echo "== #$t: худший кадр открытия, медиана $(med "${worst[@]}") мс; CPU стрима за ${SECS} с, медиана $(med "${cpu[@]}") с"
+done

@@ -10,6 +10,25 @@ enum PerfHarness {
     static let on = CommandLine.arguments.contains("--perf-test")
     static let env = ProcessInfo.processInfo.environment
     static var openTask: Int? { on ? env["PULT_PERF_TASK"].flatMap(Int.init) : nil }
+    /// PULT_PERF_STEALTH=1: окно почти прозрачное (alpha 0.01 — macOS его рисует, глазу не видно), не ловит мышь,
+    /// не активируется и стоит на экране без курсора — замер не мешает тому, кто работает за Маком.
+    static let stealth = on && env["PULT_PERF_STEALTH"] == "1"
+
+    /// Каждое новое окно — сразу прозрачным и сквозным, до первого показа.
+    @MainActor static func hideWindows() {
+        NotificationCenter.default.addObserver(forName: NSWindow.didUpdateNotification, object: nil, queue: .main) { n in
+            MainActor.assumeIsolated {
+                guard let w = n.object as? NSWindow, w.ignoresMouseEvents == false else { return }
+                w.alphaValue = 0.01
+                w.ignoresMouseEvents = true
+                w.hasShadow = false
+                let mouse = NSEvent.mouseLocation
+                if let s = NSScreen.screens.first(where: { !NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main {
+                    w.setFrame(NSRect(x: s.visibleFrame.minX + 40, y: s.visibleFrame.maxY - 900 - 40, width: 1440, height: 900), display: false)
+                }
+            }
+        }
+    }
     /// Сколько раз пересчитывались ключевые вью (только в замере) — видно, что именно перерисовывается.
     nonisolated(unsafe) static var renders: [String: Int] = [:]
     static func count(_ name: String) { if on { renders[name, default: 0] += 1 } }
@@ -24,7 +43,17 @@ enum PerfHarness {
         }
         // сначала отдельно меряю открытие задачи (чтение ленты, первая раскладка), потом — стрим
         let w = Watchdog()
-        DispatchQueue.main.asyncAfter(deadline: .now() + (Double(env["PULT_PERF_OPEN_AT"] ?? "") ?? 1)) {   // PULT_PERF_OPEN_AT=3 — после прогрева лент
+        // PULT_PERF_GO=файл: перед открытием печатаю «PERF ready» и жду этот файл — профайлер успевает подключиться к открытию
+        @MainActor func whenGo(_ f: @escaping @MainActor () -> Void) {
+            guard let go = env["PULT_PERF_GO"] else { return f() }
+            print("PERF ready"); fflush(stdout)
+            @MainActor func poll() {
+                if FileManager.default.fileExists(atPath: go) { f() }
+                else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { MainActor.assumeIsolated { poll() } } }
+            }
+            poll()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (Double(env["PULT_PERF_OPEN_AT"] ?? "") ?? 1)) { MainActor.assumeIsolated { whenGo {   // PULT_PERF_OPEN_AT=3 — после прогрева лент
             w.start()   // с момента открытия: подвисания запуска в замер открытия не попадают
             let t0 = Date()
             open(id)
@@ -43,7 +72,7 @@ enum PerfHarness {
                     run(store, id)
                 }
             }
-        }
+        } } }
     }
 
     @MainActor private static func run(_ store: AppStore, _ id: Int) {
@@ -51,7 +80,7 @@ enum PerfHarness {
         // окно всегда видно и одного размера: перекрытое окно macOS не рисует, и замер вышел бы заниженным
         if let w = NSApp.windows.first(where: { $0.isVisible }) ?? NSApp.windows.first, let screen = NSScreen.main {
             w.level = .floating
-            w.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 900 - 40, width: 1440, height: 900), display: true)
+            if !stealth { w.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 900 - 40, width: 1440, height: 900), display: true) }
             w.orderFrontRegardless()
         }
         let watchdog = Watchdog()
@@ -87,7 +116,7 @@ enum PerfHarness {
                     timer.invalidate()
                     let cpu = cpuSeconds() - cpu0
                     let r = watchdog.stop()
-                    print("PERF renders: " + renders.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + " composerH=\(TaskDetailView.composerHeight) feed=\(store.feed(id).count) streamActive=\(store.streamBox(AppStore.tkey(id, "")).active)")
+                    print("PERF renders: " + renders.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + " composerH=\(TaskDetailView.composerHeight) windowMin=\(NSApp.windows.first(where: { $0.isVisible }).map { "\(Int($0.contentMinSize.width))x\(Int($0.contentMinSize.height))" } ?? "-") feed=\(store.feed(id).count) streamActive=\(store.streamBox(AppStore.tkey(id, "")).active)")
                     print(String(format: "PERF cpu=%.2fs over %.0fs (%.0f%%) hitches>50ms=%d >100ms=%d >250ms=%d max=%.0fms total-lag=%.0fms",
                                  cpu, seconds, cpu / seconds * 100, r.over50, r.over100, r.over250, r.max * 1000, r.total * 1000))
                     fflush(stdout)

@@ -1154,6 +1154,7 @@ struct MarkdownText: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(s).font(.system(size: size - 2, design: .monospaced)).padding(10)
                     }
+                    .fixedSize(horizontal: false, vertical: true)   // горизонтальная прокрутка гибкая по высоте — без этого высота зависит от соседей
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(hex: 0x15171B), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.border))

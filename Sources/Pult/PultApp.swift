@@ -176,6 +176,17 @@ struct PultApp: App {
                 exit(0)
             }
         }
+        // картинки без окна: приложение не активируется и не забирает фокус у того, кто работает за Маком
+        if CommandLine.arguments.contains(where: { $0.hasPrefix("--render-") }) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            return
+        }
+        // замер, пока человек работает за Маком: окно прозрачное, сквозь него кликается, фокус не забирает (Perf.stealth)
+        if PerfHarness.stealth {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            PerfHarness.hideWindows()
+            return
+        }
         // запуск через `swift run` — делаем из процесса нормальное оконное приложение
         NSApplication.shared.setActivationPolicy(.regular)
         DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) }
@@ -183,6 +194,10 @@ struct PultApp: App {
 
     var body: some Scene {
         WindowGroup("Пульт") {
+            if CommandLine.arguments.contains(where: { $0.hasPrefix("--render-") }) {
+                Color.clear.frame(width: 1, height: 1)
+                    .onAppear { NSApp.windows.forEach { $0.alphaValue = 0; $0.orderOut(nil) } }
+            } else {
             RootView()
                 .environment(store)
                 .environment(store.monitor)
@@ -192,7 +207,7 @@ struct PultApp: App {
                 .environment(store.ext)
                 .environment(store.signals)
                 .preferredColorScheme(.dark)
-                .frame(minWidth: 860, minHeight: 600)
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .commands { LayoutCommands() }
@@ -249,13 +264,25 @@ struct RootView: View {
     @State private var openTask: Int?
     @AppStorage(LayoutKeys.sidebarWidth) private var sidebarWidth = 272.0
     @AppStorage(LayoutKeys.sidebarHidden) private var sidebarHidden = false
+    @AppStorage(LayoutKeys.inspectorWidth) private var inspectorWidth = 360.0
+    @AppStorage(LayoutKeys.inspectorHidden) private var inspectorHidden = false
 
     var body: some View {
-        if store.settings.onboarded != true {
-            SetupView(finish: { screen = .home }).foregroundStyle(Palette.text)
-        } else {
-            main
+        Group {
+            if store.settings.onboarded != true {
+                SetupView(finish: { screen = .home }).foregroundStyle(Palette.text)
+            } else {
+                main
+            }
         }
+        .modifier(WindowRoot(minWidth: minWidth, minHeight: 600))
+    }
+
+    /// Минимум окна из ширин панелей (боковая, правая панель задачи) и места под ленту — без измерения содержимого.
+    private var minWidth: CGFloat {
+        let side = sidebarHidden ? 56 : sidebarWidth + 6
+        let inspector = openTask != nil && !inspectorHidden ? inspectorWidth + 6 : 0
+        return max(860, side + inspector + 420)
     }
 
     private var main: some View {
@@ -919,5 +946,29 @@ struct SidebarRail: View {
                 }
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).foregroundStyle(Palette.text).help(help)
+    }
+}
+
+/// Корень окна (RootView). NSHostingView при каждом обновлении экрана спрашивает у содержимого минимальный размер окна,
+/// а `.frame(minWidth:minHeight:)` отвечает на это, измеряя всё дерево целиком — лишний полный проход раскладки
+/// (на открытии большой задачи ~20 мс). Здесь ответ сразу: минимум окна известен, содержимое просто занимает окно.
+struct WindowRoot: ViewModifier {
+    let minWidth: CGFloat, minHeight: CGFloat
+
+    func body(content: Content) -> some View {
+        FillLayout(minWidth: minWidth, minHeight: minHeight) { content }
+    }
+
+    private struct FillLayout: Layout {
+        let minWidth: CGFloat, minHeight: CGFloat
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            CGSize(width: max(minWidth, proposal.width ?? minWidth), height: max(minHeight, proposal.height ?? minHeight))
+        }
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            for v in subviews { v.place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center, proposal: ProposedViewSize(bounds.size)) }   // как .frame: по центру
+        }
+        // по умолчанию линии выравнивания собираются из детей — то есть всё содержимое раскладывается ради вопроса о размере окна
+        func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+        func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
     }
 }
