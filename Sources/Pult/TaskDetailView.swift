@@ -913,7 +913,7 @@ struct AgentMessage: View {
                 }
                 if let time { Text(FeedRow.df.string(from: time)).font(.system(size: 10)).foregroundStyle(Palette.faint) }
             }
-            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text, cache: !live, lazy: !live)   // идущий ответ меняется 15 раз в секунду — в кэш не кладу
+            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text, cache: !live)   // идущий ответ меняется 15 раз в секунду — в кэш не кладу
                 .padding(.leading, 32)
                 .padding(tint == nil ? 0 : 10)
                 .background(tint == nil ? Color.clear : Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
@@ -1126,19 +1126,10 @@ struct MarkdownText: View {
         return Text(cache ? Self.inlineCache.get(s, parse) : parse())
     }
 
-    /// Длинный ответ в ленте (десятки абзацев и таблиц): блоки — ленивым стеком, строятся только видимые.
-    /// Иначе одно такое сообщение в начале экрана целиком раскладывается при каждом открытии задачи.
-    var lazy = false
-
+    // Не LazyVStack: сообщение лежит в ленивой ленте, а вложенный ленивый стек SwiftUI раскладывает по оценке —
+    // высота ленты скачет (прокрутка прыгает вверх), а часть блоков не рисуется вовсе (пустое место вместо текста).
     var body: some View {
-        let bs = blocks
-        Group {
-            if lazy && bs.count > 12 {
-                LazyVStack(alignment: .leading, spacing: 8) { rows(bs) }
-            } else {
-                VStack(alignment: .leading, spacing: 8) { rows(bs) }
-            }
-        }
+        VStack(alignment: .leading, spacing: 8) { rows(blocks) }
         .foregroundStyle(Color(hex: 0xD6DAE0))
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
