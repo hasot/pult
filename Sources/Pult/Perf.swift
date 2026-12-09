@@ -76,6 +76,7 @@ enum PerfHarness {
                     print(String(format: "PERF open: до первого кадра %.0f мс, до ленты %.0f мс, худшее подвисание %.0f мс, всего занят %.0f мс", first * 1000, full * 1000, r.max * 1000, r.total * 1000))
                     if env["PULT_PERF_INTERACT"] != nil { interact() }
                     if env["PULT_PERF_TYPE"] != nil { return typing() }
+                    if env["PULT_PERF_SCROLL"] != nil { return scrolling() }
                     run(store, id)
                 }
             }
@@ -116,7 +117,7 @@ enum PerfHarness {
         let y0 = scroll?.contentView.bounds.origin.y ?? -1
         let p = tv.convert(NSPoint(x: vis.midX, y: vis.midY), to: nil)
         if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 120, wheel2: 0, wheel3: 0) {
-            cg.location = CGPoint(x: w.frame.minX + p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - (w.frame.minY + p.y))
+            cg.location = CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - p.y)   // событие без окна: координаты сразу в окне
             if let e = NSEvent(cgEvent: cg) { w.sendEvent(e) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -143,6 +144,35 @@ enum PerfHarness {
                     let diff = renders.filter { $0.value != r0[$0.key, default: 0] }.map { "\($0.key)+\($0.value - r0[$0.key, default: 0])" }.sorted().joined(separator: " ")
                     print(String(format: "PERF type: 100 нажатий, cpu=%.2fs (%.1f мс на нажатие), подвисаний>50мс=%d, max=%.0fms; пересчитано: %@; в поле %d знаков",
                                  cpu, cpu * 10, r.over50, r.max * 1000, diff, tv.string.count))
+                    fflush(stdout); exit(0)
+                }
+            }
+        }
+    }
+
+    /// PULT_PERF_SCROLL=1: чтение назад — лента уезжает вверх на 60 pt каждые 16 мс, 3 с: подвисания, CPU, сколько строк собрано.
+    /// Колесо в неключевом окне замера прокрутка не берёт, поэтому двигаю видимую область напрямую — ленте это то же самое.
+    @MainActor private static func scrolling() {
+        guard let w = NSApp.windows.first(where: { $0.isVisible }), let root = w.contentView else { return print("SCROLL нет окна") }
+        func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+        // лента — прокрутка, в которой ответы модели (RichTextView), а без них (PULT_SWIFTUI_TEXT) — с самым высоким документом
+        let svs = all(root).compactMap { $0 as? NSScrollView }.filter { $0.documentView != nil }
+        guard let sv = svs.first(where: { s in all(s).contains { $0 is RichTextView } }) ?? svs.max(by: { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }) else { print("SCROLL нет ленты"); exit(1) }
+        let y0 = sv.contentView.bounds.origin.y, cpu0 = cpuSeconds(), wd = Watchdog(), r0 = renders
+        wd.start()
+        var n = 0
+        Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                n += 1
+                let y = max(0, sv.contentView.bounds.origin.y - 60)
+                sv.contentView.scroll(to: NSPoint(x: sv.contentView.bounds.origin.x, y: y))
+                sv.reflectScrolledClipView(sv.contentView)
+                guard n >= 190 else { return }
+                timer.invalidate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    let r = wd.stop(quiet: true), cpu = cpuSeconds() - cpu0
+                    print(String(format: "PERF scroll: прокручено %.0f pt за 3 с, cpu=%.2fs, подвисаний>50мс=%d >100мс=%d, max=%.0fms; строк собрано %d",
+                                 y0 - sv.contentView.bounds.origin.y, cpu, r.over50, r.over100, r.max * 1000, renders["feedRow", default: 0] - r0["feedRow", default: 0]))
                     fflush(stdout); exit(0)
                 }
             }
