@@ -35,6 +35,15 @@ struct TaskDetailView: View {
     @AppStorage(LayoutKeys.inspectorWidth) private var inspectorWidth = 360.0
     @AppStorage(LayoutKeys.inspectorHidden) private var inspectorHidden = false
 
+    /// start — чат и вкладка, с которых открыть (AppStore.startView): выставлены до первого прохода, иначе первый кадр
+    /// раскладывает ленту основного чата, а onAppear тут же переключает на нужный — вся лента раскладывается дважды.
+    init(taskId: Int, start: (thread: String, page: Bool) = ("", false), close: @escaping () -> Void) {
+        self.taskId = taskId
+        self.close = close
+        _thread = State(initialValue: start.thread)
+        _page = State(initialValue: start.page)
+    }
+
     var body: some View {
         let _ = PerfHarness.count("taskView")
         if let t = store.task(taskId), let tpl = store.template(t.templateId), !store.peekFeedBox(taskId).loaded {
@@ -122,18 +131,13 @@ struct TaskDetailView: View {
     /// Вход в задачу: последний открытый в ней чат (и «Задача»/«Чаты», как было). Впервые — флоу «Команда» открывает
     /// вкладку обсуждения; все чаты закрыты или открыл с доски — страница «Задача».
     private func restoreView(_ t: TaskItem) {
-        let last = store.lastView(t.id)
-        let th = last?.thread ?? ""
-        thread = th.isEmpty || t.threads?.contains(where: { $0.id == th }) == true ? th : ""
-        if last == nil, let team = teamThread(t) { thread = team }
-        page = store.openAsPage || FeedRow.allClosed(t) || (last?.page ?? false)
+        let v = store.startView(t.id)
+        if thread != v.thread { thread = v.thread }
+        if page != v.page { page = v.page }
         store.openAsPage = false
     }
 
-    private func teamThread(_ t: TaskItem) -> String? {
-        guard store.template(t.templateId)?.lead != nil else { return nil }
-        return t.threads?.first { $0.council == true }?.id
-    }
+    private func teamThread(_ t: TaskItem) -> String? { store.teamThread(t) }
 
     /// Каждый чат продолжается своей моделью.
     private func loadModel(_ t: TaskItem, _ th: String) {
@@ -495,7 +499,7 @@ struct TaskDetailView: View {
                 .padding(.horizontal, 28).padding(.vertical, 20)
                 .frame(maxWidth: 880).frame(maxWidth: .infinity)
             }
-            .trackBottom($stickToBottom)
+            .trackBottom($stickToBottom) { proxy.scrollTo("bottom", anchor: .bottom) }
             .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: mine.count) { _, _ in
                 // своё сообщение — всегда вниз; ответы и действия модели — только если я и так внизу
@@ -913,7 +917,7 @@ struct AgentMessage: View {
                 }
                 if let time { Text(FeedRow.df.string(from: time)).font(.system(size: 10)).foregroundStyle(Palette.faint) }
             }
-            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text, cache: !live)   // идущий ответ меняется 15 раз в секунду — в кэш не кладу
+            MarkdownText(text: Self.shown(text), cache: !live)   // идущий ответ меняется 15 раз в секунду — в кэш не кладу
                 .padding(.leading, 32)
                 .padding(tint == nil ? 0 : 10)
                 .background(tint == nil ? Color.clear : Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
@@ -922,6 +926,11 @@ struct AgentMessage: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
     }
+}
+
+extension AgentMessage {
+    /// Что из ответа показывается в ленте: очень длинный — обрезан.
+    nonisolated static func shown(_ text: String) -> String { text.count > 12000 ? String(text.prefix(12000)) + "…" : text }
 }
 
 /// Файлы-медиа из ответа модели (скрины, видео, звук) — кнопками: открыть в Просмотре/QuickTime или показать в Finder.
@@ -1063,13 +1072,18 @@ struct MarkdownText: View {
         line.range(of: #"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$"#, options: .regularExpression) != nil
     }
 
-    private static let blockCache = TextCache<[Block]>(limit: 800)
+    private static let blockCache = TextCache<[Block]>(limit: 2000)
     private static let inlineCache = TextCache<AttributedString>(limit: 6000)
 
     /// Разбор — один раз на текст: лента перерисовывается часто, а ответы в ней не меняются.
-    private var blocks: [Block] { cache ? Self.blockCache.get(text) { parse() } : parse() }
+    private var blocks: [Block] { cache ? Self.blockCache.get(text) { Self.parse(text) } : Self.parse(text) }
 
-    private func parse() -> [Block] {
+    /// Разбор и сборка текста заранее, в фоне (лента прочитана — ответы внизу откроются без разбора на главном потоке).
+    nonisolated static func warm(_ text: String, size: CGFloat = 14) {
+        _ = pieceCache.get("\(size)|\(text)") { pieces(blockCache.get(text) { parse(text) }, size: size) }
+    }
+
+    nonisolated private static func parse(_ text: String) -> [Block] {
         var out: [Block] = []
         var para: [String] = []
         var code: [String]? = nil
@@ -1129,14 +1143,86 @@ struct MarkdownText: View {
     // Не LazyVStack: сообщение лежит в ленивой ленте, а вложенный ленивый стек SwiftUI раскладывает по оценке —
     // высота ленты скачет (прокрутка прыгает вверх), а часть блоков не рисуется вовсе (пустое место вместо текста).
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) { rows(blocks) }
+        Group {
+            if RichText.on {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(pieces.enumerated()), id: \.offset) { _, p in
+                        switch p {
+                        case .rich(let s): RichText(text: s)
+                        case .block(let b): block(b)
+                        }
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) { rows(blocks) }
+            }
+        }
         .foregroundStyle(Color(hex: 0xD6DAE0))
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Подряд идущие абзацы, заголовки и пункты — один текст TextKit (RichText); код, таблицы и цитаты — вью SwiftUI.
+    private enum Piece { case rich(NSAttributedString), block(Block) }
+    private static let pieceCache = TextCache<[Piece]>(limit: 2000)
+    private var pieces: [Piece] {
+        let make = { Self.pieces(blocks, size: size) }   // в кэше обычно уже есть — MarkdownText.warm
+        return cache ? Self.pieceCache.get("\(size)|\(text)", make) : make()
+    }
+
+    nonisolated private static func pieces(_ bs: [Block], size: CGFloat) -> [Piece] {
+        var out: [Piece] = []
+        var run: NSMutableAttributedString?
+        func flush() {
+            guard let r = run else { return }
+            // отступ после последнего абзаца — уже промежуток колонки, не часть текста
+            if r.length > 0, let ps = r.attribute(.paragraphStyle, at: r.length - 1, effectiveRange: nil) as? NSParagraphStyle {
+                let m = ps.mutableCopy() as! NSMutableParagraphStyle
+                m.paragraphSpacing = 0
+                let para = (r.string as NSString).paragraphRange(for: NSRange(location: r.length - 1, length: 0))
+                r.addAttribute(.paragraphStyle, value: m, range: para)
+            }
+            out.append(.rich(r)); run = nil
+        }
+        let color = NSColor(Color(hex: 0xD6DAE0)), muted = NSColor(Palette.muted)
+        for b in bs {
+            let style = NSMutableParagraphStyle()
+            style.paragraphSpacing = 8
+            let piece: NSMutableAttributedString
+            switch b {
+            case .para(let s):
+                style.lineSpacing = 3
+                style.paragraphSpacing = 5   // TextKit добавляет межстрочный интервал и после последней строки абзаца: 3 + 5 = промежуток 8, как в колонке
+                piece = RichText.inline(s, font: .systemFont(ofSize: size), color: color)
+            case .heading(let s, let level):
+                if run != nil { style.paragraphSpacingBefore = 4 }
+                piece = RichText.inline(s, font: .systemFont(ofSize: level <= 2 ? size + 2 : size, weight: .semibold), color: color)
+            case .bullet(let mark, let s):
+                style.lineSpacing = 3
+                style.paragraphSpacing = 5
+                style.tabStops = [NSTextTab(textAlignment: .right, location: 14), NSTextTab(textAlignment: .left, location: 22)]
+                style.headIndent = 22
+                piece = NSMutableAttributedString(string: "\t\(mark)\t", attributes: [.font: NSFont.systemFont(ofSize: size), .foregroundColor: muted])
+                piece.append(RichText.inline(s, font: .systemFont(ofSize: size), color: color))
+            case .table(let head, let aligns, let rows):
+                _ = MarkdownTable.rich(head: head, aligns: aligns, rows: rows, size: size)   // заодно собрать таблицу
+                flush(); out.append(.block(b)); continue
+            default:
+                flush(); out.append(.block(b)); continue
+            }
+            piece.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: piece.length))
+            // у перевода строки — шрифт абзаца: без шрифта TextKit берёт Helvetica 12 и строка выходит выше
+            if let r = run { r.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: style, .font: NSFont.systemFont(ofSize: size)])); r.append(piece) } else { run = piece }
+        }
+        flush()
+        return out
+    }
+
     private func rows(_ bs: [Block]) -> some View {
-            ForEach(Array(bs.enumerated()), id: \.offset) { _, b in
+            ForEach(Array(bs.enumerated()), id: \.offset) { _, b in block(b) }
+    }
+
+    @ViewBuilder private func block(_ b: Block) -> some View {
                 switch b {
                 case .para(let s):
                     inline(s).font(.system(size: size)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
@@ -1161,7 +1247,6 @@ struct MarkdownText: View {
                 case .table(let head, let aligns, let rows):
                     MarkdownTable(head: head, aligns: aligns, rows: rows, size: size, inline: inline)
                 }
-            }
     }
 }
 
@@ -1174,15 +1259,15 @@ struct MarkdownTable: View {
     let size: CGFloat
     let inline: (String) -> Text
 
-    private static func plain(_ s: String) -> String {
+    nonisolated private static func plain(_ s: String) -> String {
         s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "__", with: "")
     }
     private static let numericCache = TextCache<Bool>(limit: 6000)
     private static let widthCache = TextCache<CGFloat>(limit: 6000)
 
     /// Число, процент, «64/518/252», «124 (16,2%)» — такие колонки выравниваю вправо.
-    private static func numeric(_ s: String) -> Bool { numericCache.get(s) { isNumeric(s) } }
-    private static func isNumeric(_ s: String) -> Bool {
+    nonisolated private static func numeric(_ s: String) -> Bool { numericCache.get(s) { isNumeric(s) } }
+    nonisolated private static func isNumeric(_ s: String) -> Bool {
         let p = plain(s).trimmingCharacters(in: .whitespaces)
         return !p.isEmpty && p.range(of: #"^[-+−~≈]?[\d\s.,/%()*×x+−-]+[a-zA-Zа-яА-Я%]{0,3}\*?$"#, options: .regularExpression) != nil
             && p.contains(where: \.isNumber)
@@ -1190,10 +1275,10 @@ struct MarkdownTable: View {
 
     /// Ширина текста ячейки тем же шрифтом (жирный — если в ячейке есть **), без переносов.
     /// Замер через AppKit дорогой, а таблица перерисовывается вместе с лентой — помню по тексту, размеру и жирности.
-    private static func measure(_ s: String, size: CGFloat, bold: Bool) -> CGFloat {
+    nonisolated private static func measure(_ s: String, size: CGFloat, bold: Bool) -> CGFloat {
         widthCache.get("\(size)|\(bold || s.contains("**") ? 1 : 0)|\(s)") { measureNow(s, size: size, bold: bold) }
     }
-    private static func measureNow(_ s: String, size: CGFloat, bold: Bool) -> CGFloat {
+    nonisolated private static func measureNow(_ s: String, size: CGFloat, bold: Bool) -> CGFloat {
         let base = NSFont.systemFont(ofSize: size, weight: bold || s.contains("**") ? .semibold : .regular)
         let font = NSFont(descriptor: base.fontDescriptor.addingAttributes([.featureSettings: [[
             NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
@@ -1201,7 +1286,9 @@ struct MarkdownTable: View {
         return ceil(NSAttributedString(string: plain(s), attributes: [.font: font]).size().width)
     }
 
-    private var columns: [(width: CGFloat, align: Alignment)] {
+    private var columns: [(width: CGFloat, align: Alignment)] { Self.columns(head: head, aligns: aligns, rows: rows, size: size) }
+
+    nonisolated private static func columns(head: [String], aligns: [MarkdownText.Align], rows: [[String]], size: CGFloat) -> [(width: CGFloat, align: Alignment)] {
         head.indices.map { c in
             let longest = max(Self.measure(head[c], size: size - 1.5, bold: true),
                               rows.map { Self.measure($0[c], size: size - 1, bold: false) }.max() ?? 0)
@@ -1218,11 +1305,73 @@ struct MarkdownTable: View {
 
     var body: some View {
         // помещается — без прокрутки; шире ленты — прокрутка вбок
-        ViewThatFits(in: .horizontal) {
-            grid
-            ScrollView(.horizontal, showsIndicators: true) { grid }
+        if RichText.on {
+            let (t, w) = Self.rich(head: head, aligns: aligns, rows: rows, size: size)
+            let table = RichText(text: t, fixedWidth: w)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.border))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.bottom, 2)
+            ViewThatFits(in: .horizontal) {
+                table
+                ScrollView(.horizontal, showsIndicators: true) { table }.fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                grid
+                ScrollView(.horizontal, showsIndicators: true) { grid }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static let richCache = TextCache<(NSAttributedString, CGFloat)>(limit: 1000)
+
+    /// Таблица текстом AppKit и её ширина — один раз на таблицу (можно в фоне: MarkdownText.warm).
+    nonisolated static func rich(head: [String], aligns: [MarkdownText.Align], rows: [[String]], size: CGFloat) -> (NSAttributedString, CGFloat) {
+        richCache.get("\(size)|\(head.joined(separator: "\u{1}"))|\(rows.map { $0.joined(separator: "\u{1}") }.joined(separator: "\u{2}"))") {
+            let cols = columns(head: head, aligns: aligns, rows: rows, size: size)
+            return (attributed(head: head, rows: rows, size: size, cols), cols.reduce(0) { $0 + $1.width })
+        }
+    }
+
+    /// Таблица текстом AppKit (NSTextTable): ширины колонок те же, что у сетки; шапка, разделитель и полосы — атрибутами блоков.
+    nonisolated private static func attributed(head: [String], rows: [[String]], size: CGFloat, _ cols: [(width: CGFloat, align: Alignment)]) -> NSAttributedString {
+        let table = NSTextTable()
+        table.numberOfColumns = head.count
+        table.layoutAlgorithm = .fixedLayoutAlgorithm
+        table.collapsesBorders = true
+        table.hidesEmptyCells = false
+        let out = NSMutableAttributedString()
+        let headFont = NSFont.systemFont(ofSize: size - 1.5, weight: .semibold)
+        let cellFont = NSFont.monospacedDigitSystemFont(ofSize: size - 1, weight: .regular)
+        let text = NSColor(Color(hex: 0xD6DAE0)), muted = NSColor(Palette.muted)
+        for (r, cells) in ([head] + rows).enumerated() {
+            for (c, cell) in cells.enumerated() where c < cols.count {
+                let b = NSTextTableBlock(table: table, startingRow: r, rowSpan: 1, startingColumn: c, columnSpan: 1)
+                b.setContentWidth(cols[c].width - 20, type: .absoluteValueType)
+                b.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minX)
+                b.setWidth(10, type: .absoluteValueType, for: .padding, edge: .maxX)
+                b.setWidth(r == 0 ? 7 : 6, type: .absoluteValueType, for: .padding, edge: .minY)
+                b.setWidth(r == 0 ? 7 : 6, type: .absoluteValueType, for: .padding, edge: .maxY)
+                b.verticalAlignment = r == 0 ? .bottomAlignment : .topAlignment
+                if r == 0 {
+                    b.backgroundColor = NSColor(Color(hex: 0x1E2127))
+                    b.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxY)
+                    b.setBorderColor(NSColor(Palette.border), for: .maxY)
+                } else if r % 2 == 0 {
+                    b.backgroundColor = NSColor(white: 1, alpha: 0.035)
+                }
+                let ps = NSMutableParagraphStyle()
+                ps.textBlocks = [b]
+                ps.alignment = cols[c].align == .trailing ? .right : (cols[c].align == .center ? .center : .left)
+                let s = RichText.inline(cell, font: r == 0 ? headFont : cellFont, color: r == 0 ? muted : text)
+                if !(r == rows.count && c == cols.count - 1) { s.append(NSAttributedString(string: "\n")) }   // после последней ячейки — без пустой строки под таблицей
+                s.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: s.length))
+                out.append(s)
+            }
+        }
+        return out
     }
 
     private var grid: some View {
@@ -1262,16 +1411,24 @@ struct MarkdownTable: View {
 
 private extension View {
     /// Лента прокручена до низа (с запасом 80 pt)? На macOS 14 — считаем, что да (прежнее поведение).
-    @ViewBuilder func trackBottom(_ atBottom: Binding<Bool>) -> some View {
+    /// «Не внизу» — только когда прокрутили вверх. Если контент вырос под нами (ленивая лента уточнила оценки высот
+    /// строк, пришла новая запись), а лента была внизу — drift() возвращает её вниз, а не бросает посередине.
+    @ViewBuilder func trackBottom(_ atBottom: Binding<Bool>, drift: @escaping () -> Void) -> some View {
         if #available(macOS 15.0, *) {
-            onScrollGeometryChange(for: Bool.self) { g in
-                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 80
-            } action: { _, v in atBottom.wrappedValue = v }
+            onScrollGeometryChange(for: BottomGap.self) { g in
+                BottomGap(offset: g.contentOffset.y, gap: g.contentSize.height - g.contentOffset.y - g.containerSize.height)
+            } action: { old, new in
+                if new.gap <= 80 { if !atBottom.wrappedValue { atBottom.wrappedValue = true } }
+                else if new.offset < old.offset - 0.5 { atBottom.wrappedValue = false }
+                else if atBottom.wrappedValue { drift() }
+            }
         } else {
             self
         }
     }
 }
+
+private struct BottomGap: Equatable { let offset: CGFloat, gap: CGFloat }
 
 /// Строки, переносящиеся по ширине (чипы файлов).
 struct FlowLayout: Layout {

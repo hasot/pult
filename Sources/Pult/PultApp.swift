@@ -85,6 +85,35 @@ struct PultApp: App {
                 exit(0)
             }
         }
+        if CommandLine.arguments.contains("--render-bench") {   // цена раскладки последних ответов ленты без окна (PULT_SUPPORT=копия, PULT_TASK; PULT_SWIFTUI_TEXT=1 — прежний текст)
+            Task { @MainActor in
+                let st = AppStore()
+                guard let id = ProcessInfo.processInfo.environment["PULT_TASK"].flatMap(Int.init), let t = st.task(id) else { print("PULT_TASK?"); exit(1) }
+                await st.preloadFeeds([id], warmText: false)
+                let roles = st.roles(for: t)
+                let evs = Array(st.feed(id).filter { $0.kind == .chat || $0.kind == .agent }.suffix(12))
+                let chars = evs.reduce(0) { $0 + $1.text.count }
+                @MainActor func time<V: View>(_ v: V) -> (ms: Double, h: CGFloat) {
+                    let hv = NSHostingView(rootView: v.frame(width: 824).environment(st).environment(\.colorScheme, .dark))
+                    let t0 = Date()
+                    let h = hv.fittingSize.height
+                    hv.frame = NSRect(x: 0, y: 0, width: 824, height: h)
+                    hv.layoutSubtreeIfNeeded()
+                    return (Date().timeIntervalSince(t0) * 1000, h)
+                }
+                let variants: [(String, (FeedEvent) -> AnyView)] = [
+                    ("строка", { AnyView(FeedRow(event: $0, roles: roles)) }),
+                    ("markdown", { AnyView(MarkdownText(text: AppStore.cleanAgentText($0.text))) }),
+                ]
+                for (name, make) in variants {
+                    let cold = evs.map { time(make($0)) }   // первый раз: разбор разметки и сборка текста
+                    let warm = evs.map { time(make($0)) }
+                    print(String(format: "BENCH %@ (%@): %d ответов, %d знаков: первый раз %.1f мс, потом %.1f мс; высота %.0f", name, RichText.on ? "AppKit" : "SwiftUI",
+                                 evs.count, chars, cold.reduce(0) { $0 + $1.ms }, warm.reduce(0) { $0 + $1.ms }, warm.reduce(0) { $0 + $1.h }))
+                }
+                exit(0)
+            }
+        }
         if CommandLine.arguments.contains("--setup-test") {   // настройщик без окна (PULT_SUPPORT=пустая папка, PULT_ANSWER — ответ пользователя)
             Task { @MainActor in
                 let st = AppStore()   // разбирает входящие: туда приходят `pult project add`
@@ -296,7 +325,8 @@ struct RootView: View {
             }
             Group {
                 if let id = openTask, store.task(id) != nil {
-                    TaskDetailView(taskId: id, close: { openTask = nil })
+                    // своя вью на каждую задачу: состояние (чат, вкладка, черновик) не переезжает в другую задачу
+                    TaskDetailView(taskId: id, start: store.startView(id), close: { openTask = nil }).id(id)
                 } else {
                     switch screen {
                     case .all: BoardView(projectId: nil, openTask: $openTask)

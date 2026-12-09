@@ -76,7 +76,7 @@ final class AppStore {
     }
 
     /// Шум от хуков Claude Code («hook gave no usable answer») — в ленту не пускаем.
-    static func cleanAgentText(_ s: String) -> String {
+    nonisolated static func cleanAgentText(_ s: String) -> String {
         guard s.contains("hook gave no usable answer") else { return s }
         return s.split(separator: "\n", omittingEmptySubsequences: false)
             .filter { !$0.contains("hook gave no usable answer") }
@@ -470,7 +470,7 @@ final class AppStore {
         if !PerfHarness.on {
             let candidates = tasks.filter { $0.archivedAt == nil && $0.linear == nil && !$0.isExternal }.map(\.id)
             Task {
-                await preloadFeeds(candidates)
+                await preloadFeeds(candidates, warmText: false)
                 for id in candidates {
                     guard let t = task(id), t.linear == nil else { continue }
                     let firstMsg = feed(t.id).first { $0.kind == .human && $0.thread == nil }?.text ?? ""
@@ -660,13 +660,40 @@ final class AppStore {
     }
 
     /// Ленты задач — в фоне, пока их никто не открыл (поиск названий при запуске и т.п.).
-    func preloadFeeds(_ ids: [Int]) async {
+    /// Вход в задачу: последний открытый в ней чат (и «Задача»/«Чаты», как было). Впервые — флоу «Команда» открывает
+    /// вкладку обсуждения; все чаты закрыты или открыл с доски — страница «Задача».
+    func startView(_ id: Int) -> (thread: String, page: Bool) {
+        guard let t = task(id) else { return ("", false) }
+        let last = lastView(id)
+        let th = last?.thread ?? ""
+        var thread = th.isEmpty || t.threads?.contains(where: { $0.id == th }) == true ? th : ""
+        if last == nil, let team = teamThread(t) { thread = team }
+        return (thread, openAsPage || FeedRow.allClosed(t) || (last?.page ?? false))
+    }
+
+    /// Флоу «Команда»: работа идёт во вкладке обсуждения.
+    func teamThread(_ t: TaskItem) -> String? {
+        guard template(t.templateId)?.lead != nil else { return nil }
+        return t.threads?.first { $0.council == true }?.id
+    }
+
+    /// warmText — заодно разобрать разметку последних ответов (их первыми раскладывает открытая задача); для фонового
+    /// чтения всех лент (автоназвания) не нужно.
+    func preloadFeeds(_ ids: [Int], warmText: Bool = true) async {
         let todo = ids.filter { feedBoxes[$0]?.loaded != true }
         guard !todo.isEmpty else { return }
         let urls = todo.map { ($0, Paths.events($0)) }
         let loaded = await Blocking.run { () -> [(Int, [FeedEvent])] in
             var out = [(Int, [FeedEvent])](repeating: (0, []), count: urls.count)
-            DispatchQueue.concurrentPerform(iterations: urls.count) { i in out[i] = (urls[i].0, AppStore.readFeed(urls[i].1)) }
+            DispatchQueue.concurrentPerform(iterations: urls.count) { i in
+                let events = AppStore.readFeed(urls[i].1)
+                if warmText && RichText.on {
+                    for e in events.suffix(400).filter({ $0.kind == .chat || $0.kind == .agent }).suffix(12) {
+                        MarkdownText.warm(AgentMessage.shown(AppStore.cleanAgentText(e.text)))
+                    }
+                }
+                out[i] = (urls[i].0, events)
+            }
             return out
         }
         for (id, events) in loaded where feedBoxes[id]?.loaded != true {   // пока читали, ленту могли открыть — она уже свежее

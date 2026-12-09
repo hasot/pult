@@ -69,10 +69,46 @@ enum PerfHarness {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     let r = w.stop(quiet: ProcessInfo.processInfo.environment["PULT_PERF_HITCHES"] == nil)
                     print(String(format: "PERF open: до первого кадра %.0f мс, до ленты %.0f мс, худшее подвисание %.0f мс, всего занят %.0f мс", first * 1000, full * 1000, r.max * 1000, r.total * 1000))
+                    if env["PULT_PERF_INTERACT"] != nil { interact() }
                     run(store, id)
                 }
             }
         } } }
+    }
+
+    /// PULT_PERF_INTERACT=1: события прямо в окно (мышь не двигается) — колесо над текстом ответа листает ленту, протяжка выделяет текст.
+    @MainActor private static func interact() {
+        guard let w = NSApp.windows.first(where: { $0.isVisible }), let root = w.contentView else { return print("INTERACT нет окна") }
+        func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+        let texts = all(root).compactMap { $0 as? RichTextView }.filter { !$0.isHiddenOrHasHiddenAncestor && $0.visibleRect.height > 40 }
+        guard let tv = texts.first(where: { ($0.textStorage?.length ?? 0) > 200 }) ?? texts.first else { return print("INTERACT нет RichTextView, всего \(texts.count)") }
+        let scroll = all(root).compactMap { $0 as? NSScrollView }.filter { $0.documentView != nil && tv.isDescendant(of: $0) }.last
+        func mouse(_ t: NSEvent.EventType, _ at: NSPoint) -> NSEvent? {
+            NSEvent.mouseEvent(with: t, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        }
+        let vis = tv.visibleRect.intersection(tv.bounds)
+        let a = tv.convert(NSPoint(x: vis.minX + 5, y: vis.midY), to: nil)
+        let b = tv.convert(NSPoint(x: vis.maxX - 5, y: vis.midY + 30), to: nil)
+        let hit = root.superview.flatMap { $0.hitTest($0.convert(a, from: nil)) }
+        print("INTERACT hitTest над текстом → \(hit.map { String(describing: type(of: $0)) } ?? "nil")\(hit === tv ? " (он сам)" : "")")
+        var chain: [String] = []; var v: NSView? = tv
+        while let x = v { chain.append("\(type(of: x))\(x.isFlipped ? "ᶠ" : "")"); v = x.superview }
+        print("INTERACT предки: " + chain.joined(separator: " < "))
+        print("INTERACT tv в окне: \(tv.convert(tv.bounds, to: nil)), visible \(tv.visibleRect), a=\(a)")
+        if let h = hit, let sv = h.superview { print("INTERACT попал в \(type(of: h)) frame \(sv.convert(h.frame, to: nil))") }
+        // протяжка: событие нажатия — через окно, как от настоящей мыши; протяжку и отпускание NSTextView заберёт своим циклом
+        if let d = mouse(.leftMouseDragged, b), let u = mouse(.leftMouseUp, b) { NSApp.postEvent(d, atStart: false); NSApp.postEvent(u, atStart: false) }
+        if let down = mouse(.leftMouseDown, a) { tv.mouseDown(with: down) }   // окно замера не ключевое — первый клик через окно NSTextView не берёт
+        print("INTERACT протяжка мышью: выделено \(tv.selectedRange().length) знаков из \(tv.textStorage?.length ?? 0)")
+        let y0 = scroll?.contentView.bounds.origin.y ?? -1
+        let p = tv.convert(NSPoint(x: vis.midX, y: vis.midY), to: nil)
+        if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 120, wheel2: 0, wheel3: 0) {
+            cg.location = CGPoint(x: w.frame.minX + p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - (w.frame.minY + p.y))
+            if let e = NSEvent(cgEvent: cg) { w.sendEvent(e) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            print("INTERACT колесо над текстом: прокрутка \(Int(y0)) → \(Int(scroll?.contentView.bounds.origin.y ?? -1))")
+        }
     }
 
     @MainActor private static func run(_ store: AppStore, _ id: Int) {
