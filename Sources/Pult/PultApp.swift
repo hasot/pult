@@ -105,6 +105,15 @@ struct PultApp: App {
                     ("строка", { AnyView(FeedRow(event: $0, roles: roles)) }),
                     ("markdown", { AnyView(MarkdownText(text: AppStore.cleanAgentText($0.text))) }),
                 ]
+                if ProcessInfo.processInfo.environment["PULT_BENCH_SIDEBAR"] != nil {   // боковая панель целиком: первый раз и повторно
+                    @MainActor func side() -> some View {
+                        Sidebar(screen: .constant(.home), openTask: .constant(id)).frame(width: 272, height: 900)
+                            .environment(st.services).environment(st.linear).environment(st.signals).environment(st.monitor).environment(st.requests).environment(st.ext)
+                    }
+                    let a = time(side()).ms, b = time(side()).ms, c = (0..<5).map { _ in time(side()).ms }.min() ?? 0
+                    print(String(format: "BENCH боковая панель: первый %.1f, второй %.1f, лучший %.1f мс; задач %d, проектов %d", a, b, c, st.tasks.count, st.projects.count))
+                    exit(0)
+                }
                 for (name, make) in variants {
                     let cold = evs.map { time(make($0)) }   // первый раз: разбор разметки и сборка текста
                     let warm = evs.map { time(make($0)) }
