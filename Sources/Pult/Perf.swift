@@ -75,6 +75,7 @@ enum PerfHarness {
                     let r = w.stop(quiet: ProcessInfo.processInfo.environment["PULT_PERF_HITCHES"] == nil)
                     print(String(format: "PERF open: до первого кадра %.0f мс, до ленты %.0f мс, худшее подвисание %.0f мс, всего занят %.0f мс", first * 1000, full * 1000, r.max * 1000, r.total * 1000))
                     if env["PULT_PERF_INTERACT"] != nil { interact() }
+                    if env["PULT_PERF_TYPE"] != nil { return typing() }
                     run(store, id)
                 }
             }
@@ -120,6 +121,31 @@ enum PerfHarness {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             print("INTERACT колесо над текстом: прокрутка \(Int(y0)) → \(Int(scroll?.contentView.bounds.origin.y ?? -1))")
+        }
+    }
+
+    /// PULT_PERF_TYPE=1: набор в поле ввода — 20 знаков в секунду 5 с: CPU, подвисания и что пересчитывается на каждое нажатие.
+    @MainActor private static func typing() {
+        guard let w = NSApp.windows.first(where: { $0.isVisible }), let root = w.contentView else { return print("TYPE нет окна") }
+        func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+        guard let tv = all(root).compactMap({ $0 as? NSTextView }).first(where: { $0.isEditable }) else { print("TYPE нет поля ввода"); exit(1) }
+        let r0 = renders, cpu0 = cpuSeconds(), wd = Watchdog()
+        wd.start()
+        var n = 0
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                n += 1
+                tv.insertText(n % 12 == 0 ? " " : "а", replacementRange: NSRange(location: NSNotFound, length: 0))
+                guard n >= 100 else { return }
+                timer.invalidate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    let r = wd.stop(quiet: true), cpu = cpuSeconds() - cpu0
+                    let diff = renders.filter { $0.value != r0[$0.key, default: 0] }.map { "\($0.key)+\($0.value - r0[$0.key, default: 0])" }.sorted().joined(separator: " ")
+                    print(String(format: "PERF type: 100 нажатий, cpu=%.2fs (%.1f мс на нажатие), подвисаний>50мс=%d, max=%.0fms; пересчитано: %@; в поле %d знаков",
+                                 cpu, cpu * 10, r.over50, r.max * 1000, diff, tv.string.count))
+                    fflush(stdout); exit(0)
+                }
+            }
         }
     }
 

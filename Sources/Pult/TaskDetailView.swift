@@ -6,7 +6,6 @@ struct TaskDetailView: View {
     let taskId: Int
     let close: () -> Void
     @State private var filterStage: String? = nil
-    @State private var message = ""
     @State private var chatEngine: Engine = .claude
     @State private var chatModel = ""
     @State private var thread = ""
@@ -25,10 +24,6 @@ struct TaskDetailView: View {
     static var composerHeight: CGFloat = 120
     @State private var confirmRemove: [String]? = nil
     @State private var editingTitle = false
-    @State private var attachments: [URL] = []
-    @State private var pasteMonitor: Any?
-    @State private var dropHover = false
-    @FocusState private var composerFocused: Bool
     @State private var titleDraft = ""
     @State private var renamingThread: String?
     @State private var threadDraft = ""          // "" — основной чат, иначе id дополнительного
@@ -69,7 +64,9 @@ struct TaskDetailView: View {
                         feedColumn(t, tpl, roles)
                         Divider().overlay(Palette.border)
                         if restReady {
-                            composer(t).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { Self.composerHeight = $0 }
+                            Composer(task: t, thread: thread, answering: thread.isEmpty && t.status == .waiting && t.waitReason != .acceptance && t.waitReason != .external,
+                                     busy: threadBusy(t, thread), chatEngine: $chatEngine, chatModel: $chatModel)
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { Self.composerHeight = $0 }
                         } else {
                             Color.clear.frame(height: Self.composerHeight)   // высота, какой поле ввода было в прошлый раз, — лента не сдвигается
                         }
@@ -225,21 +222,6 @@ struct TaskDetailView: View {
     }
 
     /// Режим чата: обычный или «обсуждение втроём» — переключается прямо у поля ввода.
-    private func councilToggle(_ t: TaskItem) -> some View {
-        let on = store.isCouncil(t, thread), three = store.isThree(t, thread)
-        return Button { store.setCouncil(t.id, thread, !on) } label: {
-            Label(three ? "Три мнения" : (on ? "Обсуждение" : "Один"), systemImage: on ? "person.3.fill" : "person")
-                .font(.system(size: 11, weight: on ? .semibold : .regular))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(on ? Color(hex: 0x2A3040) : Color.clear, in: Capsule())
-                .overlay(Capsule().stroke(on ? Color(hex: 0x3A4A66) : Palette.border))
-                .contentShape(Capsule())
-        }.buttonStyle(.plain).foregroundStyle(on ? Palette.text : Palette.muted)
-        .help(three ? "Три мнения: все отвечают сами, потом вслепую оценивают друг друга. Нажми — обычный чат с одной моделью (режимы — правый клик по вкладке)"
-              : on ? "Обсуждение втроём: \(chatEngine.title) делает, остальные оценивают и правят. Нажми — обычный чат с одной моделью"
-                 : "Обычный чат с одной моделью. Нажми — обсуждение втроём: \(chatEngine.title) делает, остальные модели оценивают и правят")
-    }
-
     private func engineOf(_ t: TaskItem, _ th: String) -> Engine? {
         guard let c = t.stageModels?["chat"] else { return nil }
         return Engine(rawValue: String(c.split(separator: ":").first ?? ""))
@@ -613,13 +595,104 @@ struct TaskDetailView: View {
         }
     }
 
+}
+
+/// Поле ввода задачи — своя вью со своим черновиком: нажатие клавиши пересчитывает только её, а не весь экран задачи
+/// (шапку, группировку ленты, правую колонку) — так было ~11 мс на каждую букву.
+struct Composer: View {
+    @Environment(AppStore.self) var store
+    let task: TaskItem
+    let thread: String
+    let answering: Bool
+    let busy: Bool
+    @Binding var chatEngine: Engine
+    @Binding var chatModel: String
+    @State private var message = ""
+    @State private var attachments: [URL] = []
+    @State private var pasteMonitor: Any?
+    @State private var dropHover = false
+    @FocusState private var composerFocused: Bool
+
+    /// Поле ввода как в чат-приложениях: ⏎ — отправить, ⇧⏎ — новая строка; движок и модель — прямо под текстом.
+    var body: some View {
+        let t = task
+        let empty = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            if answering {
+                Label("Агенты ждут ответа — он уйдёт в задачу, флоу продолжится", systemImage: "arrowshape.turn.up.left.fill")
+                    .font(.system(size: 11)).foregroundStyle(Palette.waiting)
+            }
+            VStack(spacing: 0) {
+                if !attachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(attachments, id: \.self) { u in
+                                ImageThumb(path: u.path, height: 64) { attachments.removeAll { $0 == u } }
+                            }
+                        }.padding(.horizontal, 12).padding(.top, 10)
+                    }
+                }
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $message).font(.system(size: 14))
+                        .focused($composerFocused)
+                        .scrollContentBackground(.hidden)
+                        .frame(height: composerHeight)
+                        .padding(.horizontal, 10).padding(.top, 10)
+                        .onKeyPress(keys: [.return]) { press in
+                            if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
+                            send()
+                            return .handled
+                        }
+                    if message.isEmpty {
+                        Text(answering ? "Ответ агентам…" : (store.isThree(t, thread) ? "Вопрос — Claude, Codex и Gemini ответят независимо и вслепую оценят друг друга" : store.isCouncil(t, thread) ? "Задание — \(chatEngine.title) сделает, остальные оценят и предложат правки, пока все не согласятся" : (busy ? "Модель работает — можно написать следующее сообщение" : "Сообщение модели… скрин — ⌘V или перетащи сюда")))
+                            .font(.system(size: 14)).foregroundStyle(Palette.faint).padding(.horizontal, 15).padding(.top, 10).allowsHitTesting(false)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button { attachments += Attachments.pick(taskId: t.id) } label: {
+                        Image(systemName: "paperclip").font(.system(size: 13)).frame(width: 24, height: 24).contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(Palette.muted).help("Прикрепить картинку (или ⌘V скрин, или перетащи файл)")
+                    if !answering {
+                        LazyPicker(label: chatEngine.title, selection: $chatEngine) { Engine.allCases.map { ($0.title, $0) } }
+                            .fixedSize()
+                            .onChange(of: chatEngine) { _, e in if !ModelCatalog.models(e).contains(where: { $0.value == chatModel }) { chatModel = "" } }
+                        ModelPicker(engine: chatEngine, model: $chatModel).fixedSize()
+                        councilToggle(t)
+                    }
+                    Spacer()
+                    Text("⏎ отправить · ⇧⏎ строка").font(.system(size: 10)).foregroundStyle(Palette.faint)
+                    if busy && empty && (t.status == .running || t.status == .queue) {
+                        Button { if thread.isEmpty { store.stop(t.id) } else { store.stopThread(t.id, thread) } } label: {
+                            Image(systemName: "stop.fill").font(.system(size: 11)).frame(width: 28, height: 28)
+                                .background(Palette.danger.opacity(0.85), in: Circle()).foregroundStyle(.white)
+                        }.buttonStyle(.plain).help("Остановить")
+                    } else {
+                        Button { send() } label: {
+                            Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).frame(width: 28, height: 28)
+                                .background(empty ? Color(hex: 0x3A3F47) : Palette.running, in: Circle()).foregroundStyle(.white)
+                        }.buttonStyle(.plain).disabled(empty).keyboardShortcut(.return, modifiers: .command).help("Отправить")
+                    }
+                }.padding(.horizontal, 10).padding(.bottom, 8).padding(.top, 2)
+            }
+            .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(dropHover ? Palette.running : (answering ? Color(hex: 0x5A4520) : Color(hex: 0x30353D)), lineWidth: dropHover ? 2 : 1))
+            .onDrop(of: [.fileURL, .image], isTargeted: $dropHover) { handleDrop($0, t.id) }
+        }
+        .padding(.horizontal, 28).padding(.vertical, 14)
+        .frame(maxWidth: 880).frame(maxWidth: .infinity)
+        .onAppear { installPasteMonitor(t.id) }
+        .onDisappear { if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil } }
+    }
+
+
     /// Поле растёт вместе с текстом: от двух строк до ~8.
     private var composerHeight: CGFloat {
         let lines = message.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + 1 + $1.count / 90 }
         return min(170, max(44, CGFloat(lines) * 19 + 8))
     }
 
-    private func send(_ t: TaskItem, answering: Bool) {
+    private func send() {
+        let t = task
         var m = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !m.isEmpty || !attachments.isEmpty else { return }
         if m.isEmpty { m = attachments.count == 1 ? "Посмотри скрин" : "Посмотри скрины" }
@@ -668,76 +741,19 @@ struct TaskDetailView: View {
         return used
     }
 
-    /// Поле ввода как в чат-приложениях: ⏎ — отправить, ⇧⏎ — новая строка; движок и модель — прямо под текстом.
-    private func composer(_ t: TaskItem) -> some View {
-        let answering = thread.isEmpty && t.status == .waiting && t.waitReason != .acceptance && t.waitReason != .external
-        let busy = threadBusy(t, thread)
-        let empty = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
-        return VStack(alignment: .leading, spacing: 6) {
-            if answering {
-                Label("Агенты ждут ответа — он уйдёт в задачу, флоу продолжится", systemImage: "arrowshape.turn.up.left.fill")
-                    .font(.system(size: 11)).foregroundStyle(Palette.waiting)
-            }
-            VStack(spacing: 0) {
-                if !attachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(attachments, id: \.self) { u in
-                                ImageThumb(path: u.path, height: 64) { attachments.removeAll { $0 == u } }
-                            }
-                        }.padding(.horizontal, 12).padding(.top, 10)
-                    }
-                }
-                ZStack(alignment: .topLeading) {
-                    TextEditor(text: $message).font(.system(size: 14))
-                        .focused($composerFocused)
-                        .scrollContentBackground(.hidden)
-                        .frame(height: composerHeight)
-                        .padding(.horizontal, 10).padding(.top, 10)
-                        .onKeyPress(keys: [.return]) { press in
-                            if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
-                            send(t, answering: answering)
-                            return .handled
-                        }
-                    if message.isEmpty {
-                        Text(answering ? "Ответ агентам…" : (store.isThree(t, thread) ? "Вопрос — Claude, Codex и Gemini ответят независимо и вслепую оценят друг друга" : store.isCouncil(t, thread) ? "Задание — \(chatEngine.title) сделает, остальные оценят и предложат правки, пока все не согласятся" : (busy ? "Модель работает — можно написать следующее сообщение" : "Сообщение модели… скрин — ⌘V или перетащи сюда")))
-                            .font(.system(size: 14)).foregroundStyle(Palette.faint).padding(.horizontal, 15).padding(.top, 10).allowsHitTesting(false)
-                    }
-                }
-                HStack(spacing: 8) {
-                    Button { attachments += Attachments.pick(taskId: t.id) } label: {
-                        Image(systemName: "paperclip").font(.system(size: 13)).frame(width: 24, height: 24).contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(Palette.muted).help("Прикрепить картинку (или ⌘V скрин, или перетащи файл)")
-                    if !answering {
-                        LazyPicker(label: chatEngine.title, selection: $chatEngine) { Engine.allCases.map { ($0.title, $0) } }
-                            .fixedSize()
-                            .onChange(of: chatEngine) { _, e in if !ModelCatalog.models(e).contains(where: { $0.value == chatModel }) { chatModel = "" } }
-                        ModelPicker(engine: chatEngine, model: $chatModel).fixedSize()
-                        councilToggle(t)
-                    }
-                    Spacer()
-                    Text("⏎ отправить · ⇧⏎ строка").font(.system(size: 10)).foregroundStyle(Palette.faint)
-                    if busy && empty && (t.status == .running || t.status == .queue) {
-                        Button { if thread.isEmpty { store.stop(t.id) } else { store.stopThread(t.id, thread) } } label: {
-                            Image(systemName: "stop.fill").font(.system(size: 11)).frame(width: 28, height: 28)
-                                .background(Palette.danger.opacity(0.85), in: Circle()).foregroundStyle(.white)
-                        }.buttonStyle(.plain).help("Остановить")
-                    } else {
-                        Button { send(t, answering: answering) } label: {
-                            Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).frame(width: 28, height: 28)
-                                .background(empty ? Color(hex: 0x3A3F47) : Palette.running, in: Circle()).foregroundStyle(.white)
-                        }.buttonStyle(.plain).disabled(empty).keyboardShortcut(.return, modifiers: .command).help("Отправить")
-                    }
-                }.padding(.horizontal, 10).padding(.bottom, 8).padding(.top, 2)
-            }
-            .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(dropHover ? Palette.running : (answering ? Color(hex: 0x5A4520) : Color(hex: 0x30353D)), lineWidth: dropHover ? 2 : 1))
-            .onDrop(of: [.fileURL, .image], isTargeted: $dropHover) { handleDrop($0, t.id) }
-        }
-        .padding(.horizontal, 28).padding(.vertical, 14)
-        .frame(maxWidth: 880).frame(maxWidth: .infinity)
-        .onAppear { installPasteMonitor(t.id) }
-        .onDisappear { if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil } }
+    private func councilToggle(_ t: TaskItem) -> some View {
+        let on = store.isCouncil(t, thread), three = store.isThree(t, thread)
+        return Button { store.setCouncil(t.id, thread, !on) } label: {
+            Label(three ? "Три мнения" : (on ? "Обсуждение" : "Один"), systemImage: on ? "person.3.fill" : "person")
+                .font(.system(size: 11, weight: on ? .semibold : .regular))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(on ? Color(hex: 0x2A3040) : Color.clear, in: Capsule())
+                .overlay(Capsule().stroke(on ? Color(hex: 0x3A4A66) : Palette.border))
+                .contentShape(Capsule())
+        }.buttonStyle(.plain).foregroundStyle(on ? Palette.text : Palette.muted)
+        .help(three ? "Три мнения: все отвечают сами, потом вслепую оценивают друг друга. Нажми — обычный чат с одной моделью (режимы — правый клик по вкладке)"
+              : on ? "Обсуждение втроём: \(chatEngine.title) делает, остальные оценивают и правят. Нажми — обычный чат с одной моделью"
+                 : "Обычный чат с одной моделью. Нажми — обсуждение втроём: \(chatEngine.title) делает, остальные модели оценивают и правят")
     }
 
 }
