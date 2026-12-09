@@ -375,6 +375,7 @@ final class TaskSignals {
         guard let store, let t = store.task(id) else { return }
         let main = t.pr?.url
         let known = Set((t.morePRs ?? []).map(\.url))
+        await store.preloadFeeds([id])
         let feed = store.feed(id), skip = notOurs
         // ссылки на PR по всей ленте — в фоне
         let urls = await Blocking.run { () -> [String] in
@@ -531,7 +532,8 @@ struct TaskBadges: View {
                 }
             }
             if (signals.servers[task.id] ?? []).isEmpty, !compact,
-               let l = TaskSignals.lastLaunch(store.feed(task.id), taskPort: AppStore.port(for: task.id)) {
+               let feed = store.feedIfLoaded(task.id),   // шапка рисуется и до того, как лента дочитана, — диск в body не трогаю
+               let l = TaskSignals.lastLaunch(taskId: task.id, feed, taskPort: AppStore.port(for: task.id)) {
                 HStack(spacing: 5) {
                     Circle().stroke(Palette.faint).frame(width: 6, height: 6)
                     Text("сервер" + (l.port.map { " :" + String($0) } ?? "") + " остановлен")
@@ -632,7 +634,7 @@ struct TaskPRServerPanel: View {
             }
             let servers = signals.servers[task.id] ?? []
             if servers.isEmpty {
-                if let l = TaskSignals.lastLaunch(taskId: task.id, store.feed(task.id), taskPort: AppStore.port(for: task.id)) {
+                if let feed = store.feedIfLoaded(task.id), let l = TaskSignals.lastLaunch(taskId: task.id, feed, taskPort: AppStore.port(for: task.id)) {
                     HStack(alignment: .top, spacing: 6) {
                         Circle().stroke(Palette.faint).frame(width: 7, height: 7).padding(.top, 4)
                         VStack(alignment: .leading, spacing: 1) {

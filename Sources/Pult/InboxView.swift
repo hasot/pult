@@ -154,7 +154,8 @@ struct ThreadView: View {
     var body: some View {
         if let t = store.task(taskId) {
             let roles = store.roles(for: t)
-            let items = store.feed(t.id).filter { $0.kind != .tool }
+            let loaded = store.feedIfLoaded(t.id)   // нет в памяти — дочитывается в фоне (.task ниже), а не в body
+            let items = (loaded ?? []).filter { $0.kind != .tool }
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
@@ -171,7 +172,9 @@ struct ThreadView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 10) {
-                                if items.isEmpty {
+                                if loaded == nil {
+                                    ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                                } else if items.isEmpty {
                                     Text("В деле пока пусто. Напиши модели — она увидит всё, что есть по задаче.")
                                         .font(.system(size: 12)).foregroundStyle(Palette.faint)
                                 }
@@ -183,7 +186,10 @@ struct ThreadView: View {
                             }.padding(20)
                         }
                         .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
-                        .onChange(of: items.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        .onChange(of: items.count) { old, _ in
+                            if old == 0 { proxy.scrollTo("bottom", anchor: .bottom) } else { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        }
+                        .task(id: taskId) { await store.preloadFeeds([taskId]) }
                     }
                     Divider().overlay(Palette.border)
                     composer(t)

@@ -25,14 +25,21 @@ enum PerfHarness {
         // сначала отдельно меряю открытие задачи (чтение ленты, первая раскладка), потом — стрим
         let w = Watchdog()
         w.start()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (Double(env["PULT_PERF_OPEN_AT"] ?? "") ?? 1)) {   // PULT_PERF_OPEN_AT=3 — после прогрева лент
             let t0 = Date()
             open(id)
             DispatchQueue.main.async {
                 let first = Date().timeIntervalSince(t0)
+                // лента могла дочитываться в фоне — жду её и кадр с ней
+                var full = 0.0
+                @MainActor func waitFeed() {
+                    if store.peekFeedBox(id).loaded { DispatchQueue.main.async { full = Date().timeIntervalSince(t0) } }
+                    else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.002) { MainActor.assumeIsolated { waitFeed() } } }
+                }
+                waitFeed()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     let r = w.stop(quiet: true)
-                    print(String(format: "PERF open: до первого кадра %.0f мс, худшее подвисание %.0f мс", first * 1000, r.max * 1000))
+                    print(String(format: "PERF open: до первого кадра %.0f мс, до ленты %.0f мс, худшее подвисание %.0f мс, всего занят %.0f мс", first * 1000, full * 1000, r.max * 1000, r.total * 1000))
                     run(store, id)
                 }
             }

@@ -623,6 +623,12 @@ final class AppStore {
 
     func feed(_ taskId: Int) -> [FeedEvent] { feedBox(taskId).events }
 
+    /// Лента, если уже в памяти; нет — nil (вью перерисуется, когда её дочитают в фоне). Для мест, которые не должны читать диск в body.
+    func feedIfLoaded(_ taskId: Int) -> [FeedEvent]? {
+        let b = peekFeedBox(taskId)
+        return b.loaded ? b.events : nil
+    }
+
     /// Лента задачи без чтения с диска: экран смотрит loaded и, если её ещё нет, грузит в фоне (preloadFeeds).
     func peekFeedBox(_ taskId: Int) -> FeedBox {
         if let b = feedBoxes[taskId] { return b }
