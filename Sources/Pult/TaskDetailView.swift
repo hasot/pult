@@ -21,6 +21,8 @@ struct TaskDetailView: View {
     /// Открытие в два кадра: сначала шапка и лента (за ними задачу и открывают), следующим — поле ввода и правая колонка.
     /// Целиком экран SwiftUI строит одним блоком 100–150 мс; так ни один кадр не дольше ~100 мс, лента видна сразу.
     @State private var restReady = false
+    /// Последняя высота поля ввода — для заглушки на первый кадр.
+    static var composerHeight: CGFloat = 120
     @State private var confirmRemove: [String]? = nil
     @State private var editingTitle = false
     @State private var attachments: [URL] = []
@@ -57,7 +59,11 @@ struct TaskDetailView: View {
                     VStack(spacing: 0) {
                         feedColumn(t, tpl, roles)
                         Divider().overlay(Palette.border)
-                        if restReady { composer(t) } else { Color.clear.frame(height: 96) }
+                        if restReady {
+                            composer(t).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { Self.composerHeight = $0 }
+                        } else {
+                            Color.clear.frame(height: Self.composerHeight)   // высота, какой поле ввода было в прошлый раз, — лента не сдвигается
+                        }
                     }.frame(maxWidth: .infinity)
                     }
                     if !inspectorHidden {
@@ -274,9 +280,9 @@ struct TaskDetailView: View {
                     .onTapGesture(count: 2) { titleDraft = t.title; editingTitle = true }
                     .help("Двойной клик — переименовать")
             }
-            Menu {
-                ForEach(store.templates) { x in Button(x.name) { store.changeTemplate(t.id, to: x.id) } }
-            } label: { Chip(text: tpl.name) }.menuStyle(.borderlessButton).fixedSize()
+            LazyMenu(items: { store.templates.map { x in MenuAction(title: x.name) { store.changeTemplate(t.id, to: x.id) } } }) {
+                Chip(text: tpl.name)
+            }.fixedSize()
             TaskBadges(task: t).fixedSize()
             Spacer(minLength: 8)
             TaskLoadLabel(taskId: t.id)
@@ -285,15 +291,19 @@ struct TaskDetailView: View {
             } else if t.status == .waiting && (t.waitReason == .stopped || t.waitReason == .error) {
                 Button("Продолжить") { store.resume(t.id) }
             }
-            Menu {
-                if !t.worktree.isEmpty {
-                    Button("Открыть worktree в Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: t.worktree)) }
-                    Button("Удалить worktree…") {
-                        Task { let d = await store.dirtyFiles(t.id); if d.isEmpty { store.removeWorktree(t.id) } else { confirmRemove = d } }
-                    }
+            LazyMenu(items: {
+                var m: [MenuAction] = []
+                if let wt = store.task(taskId)?.worktree, !wt.isEmpty {
+                    m.append(MenuAction(title: "Открыть worktree в Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: wt)) })
+                    m.append(MenuAction(title: "Удалить worktree…") {
+                        Task { let d = await store.dirtyFiles(taskId); if d.isEmpty { store.removeWorktree(taskId) } else { confirmRemove = d } }
+                    })
                 }
-                Button("Удалить задачу", role: .destructive) { store.delete(t.id); close() }
-            } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
+                m.append(MenuAction(title: "Удалить задачу", destructive: true) { store.delete(taskId); close() })
+                return m
+            }) {
+                Image(systemName: "ellipsis.circle").font(.system(size: 14)).foregroundStyle(Palette.muted).frame(width: 22, height: 22)
+            }.fixedSize()
             PanelToggle(systemImage: "sidebar.right", help: inspectorHidden ? "Показать панель задачи (⌥⌘0)" : "Скрыть панель задачи (⌥⌘0)") {
                 withAnimation(.easeOut(duration: 0.15)) { inspectorHidden.toggle() }
             }
@@ -903,7 +913,7 @@ struct AgentMessage: View {
                 }
                 if let time { Text(FeedRow.df.string(from: time)).font(.system(size: 10)).foregroundStyle(Palette.faint) }
             }
-            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text, cache: !live)   // идущий ответ меняется 15 раз в секунду — в кэш не кладу
+            MarkdownText(text: text.count > 12000 ? String(text.prefix(12000)) + "…" : text, cache: !live, lazy: !live)   // идущий ответ меняется 15 раз в секунду — в кэш не кладу
                 .padding(.leading, 32)
                 .padding(tint == nil ? 0 : 10)
                 .background(tint == nil ? Color.clear : Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
@@ -1116,9 +1126,26 @@ struct MarkdownText: View {
         return Text(cache ? Self.inlineCache.get(s, parse) : parse())
     }
 
+    /// Длинный ответ в ленте (десятки абзацев и таблиц): блоки — ленивым стеком, строятся только видимые.
+    /// Иначе одно такое сообщение в начале экрана целиком раскладывается при каждом открытии задачи.
+    var lazy = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in
+        let bs = blocks
+        Group {
+            if lazy && bs.count > 12 {
+                LazyVStack(alignment: .leading, spacing: 8) { rows(bs) }
+            } else {
+                VStack(alignment: .leading, spacing: 8) { rows(bs) }
+            }
+        }
+        .foregroundStyle(Color(hex: 0xD6DAE0))
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func rows(_ bs: [Block]) -> some View {
+            ForEach(Array(bs.enumerated()), id: \.offset) { _, b in
                 switch b {
                 case .para(let s):
                     inline(s).font(.system(size: size)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
@@ -1143,10 +1170,6 @@ struct MarkdownText: View {
                     MarkdownTable(head: head, aligns: aligns, rows: rows, size: size, inline: inline)
                 }
             }
-        }
-        .foregroundStyle(Color(hex: 0xD6DAE0))
-        .textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

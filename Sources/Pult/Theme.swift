@@ -177,6 +177,34 @@ struct LazyPicker<V: Hashable>: View {
     }
 }
 
+/// Пункт меню для LazyMenu.
+struct MenuAction {
+    let title: String
+    var destructive = false
+    let action: () -> Void
+}
+
+/// Меню-кнопка, чьё NSMenu собирается по клику: Menu(.borderlessButton) сразу создаёт NSPopUpButton со всеми пунктами,
+/// а в шапке задачи их два (выбор флоу по всем шаблонам и «…») — это время каждого открытия задачи.
+struct LazyMenu<Label: View>: View {
+    let items: () -> [MenuAction]
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Button(action: popUp) { label().contentShape(Rectangle()) }.buttonStyle(.plain)
+    }
+
+    private func popUp() {
+        let menu = NSMenu()
+        for x in items() {
+            let item = ActionMenuItem(title: x.title, handler: x.action)
+            if x.destructive { item.attributedTitle = NSAttributedString(string: x.title, attributes: [.foregroundColor: NSColor.systemRed]) }
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+}
+
 /// Пункт меню с замыканием вместо target/action.
 final class ActionMenuItem: NSMenuItem {
     private let handler: () -> Void

@@ -87,7 +87,7 @@ enum PerfHarness {
                     timer.invalidate()
                     let cpu = cpuSeconds() - cpu0
                     let r = watchdog.stop()
-                    print("PERF renders: " + renders.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + " feed=\(store.feed(id).count) streamActive=\(store.streamBox(AppStore.tkey(id, "")).active)")
+                    print("PERF renders: " + renders.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + " composerH=\(TaskDetailView.composerHeight) feed=\(store.feed(id).count) streamActive=\(store.streamBox(AppStore.tkey(id, "")).active)")
                     print(String(format: "PERF cpu=%.2fs over %.0fs (%.0f%%) hitches>50ms=%d >100ms=%d >250ms=%d max=%.0fms total-lag=%.0fms",
                                  cpu, seconds, cpu / seconds * 100, r.over50, r.over100, r.over250, r.max * 1000, r.total * 1000))
                     fflush(stdout)
