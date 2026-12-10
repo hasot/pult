@@ -191,6 +191,8 @@ enum PerfHarness {
         watchdog.start()
         let cpu0 = cpuSeconds()
         var tick = 0, w = 0
+        let toolEvery = Int(env["PULT_PERF_TOOLS"] ?? "").map { max(1, 30 / max($0, 1)) } ?? 0
+        let other = store.tasks.first { $0.id != id }?.id
         store.setActivity(id, "Думает")
         Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { timer in
             MainActor.assumeIsolated {
@@ -198,6 +200,12 @@ enum PerfHarness {
                 var chunk = ""
                 for _ in 0..<3 { chunk += words[w % words.count] + " "; w += 1 }
                 store.stream(id, role: "chat", chunk)
+                // PULT_PERF_TOOLS=8: столько вызовов инструментов в секунду — в открытой задаче и в соседней (так работает живой агент)
+                if toolEvery > 0 && tick % toolEvery == 0 {
+                    store.append(id, FeedEvent(kind: .tool, role: "chat", text: "Read src/components/File\(tick).tsx"))
+                    store.setActivity(id, "Read File\(tick).tsx")
+                    if let o = other { store.setActivity(o, "Grep useMediaQuery #\(tick)") }
+                }
                 if tick % 60 == 0 {
                     store.append(id, FeedEvent(kind: .tool, role: "chat", text: "$ rg -n useMediaQuery src/components #\(tick)"))
                     store.setActivity(id, "$ rg -n useMediaQuery #\(tick)")

@@ -31,6 +31,21 @@ final class StreamBox {
     var text = ""   // уже очищенный для показа
 }
 
+/// Что сейчас делает один чат («Думает», «Read File.tsx») — для строки внизу ленты. Отдельный объект: текст меняется на
+/// каждом вызове инструмента, и перерисовываться должна эта строка, а не весь экран задачи.
+@Observable @MainActor
+final class ActivityBox {
+    @ObservationIgnored let id: Int
+    @ObservationIgnored let thread: String
+    private(set) var text: String?
+    private(set) var since: Date?
+    init(_ id: Int, _ thread: String) { self.id = id; self.thread = thread }
+    func set(_ a: (text: String, since: Date)?) {
+        if text != a?.text { text = a?.text }
+        if since != a?.since { since = a?.since }
+    }
+}
+
 /// Последнее событие задачи для сайдбара и списков (время, чьё) — без загрузки всей ленты.
 struct ActivityStamp: Equatable {
     let ts: Date
@@ -67,7 +82,33 @@ final class AppStore {
     @ObservationIgnored private var streamFlushPending = false
     @ObservationIgnored private var flushedLen: [String: Int] = [:]
     /// Что сейчас происходит в задаче — для индикатора в ленте («готовлю worktree», «думает», «читает файл…»).
-    var activity: [Int: (text: String, since: Date)] = [:]
+    /// Экраны этот словарь не наблюдают (текст меняется на каждом вызове инструмента — весь экран задачи перерисовывался бы
+    /// ~10 раз в секунду): занят ли чат — activeKeys, меняется только на старте и в конце; текст — activityBox.
+    @ObservationIgnored var activity: [Int: (text: String, since: Date)] = [:] { didSet { activityChanged() } }
+    /// Ключи чатов, где сейчас идёт работа: "\(id)" — activity, tkey(id, чат) — threadActivity.
+    private(set) var activeKeys: Set<String> = []
+    @ObservationIgnored private var activityBoxes: [String: ActivityBox] = [:]
+    func activityBox(_ id: Int, _ th: String) -> ActivityBox {
+        let k = Self.tkey(id, th)
+        if let b = activityBoxes[k] { return b }
+        let b = ActivityBox(id, th)
+        b.set(activityNow(id, th))
+        activityBoxes[k] = b
+        return b
+    }
+    /// Работа в чате: Чат 1 — это activity этапов/чата или threadActivity[tkey(id, "")].
+    func activityNow(_ id: Int, _ th: String) -> (text: String, since: Date)? {
+        th.isEmpty ? (activity[id] ?? threadActivity[Self.tkey(id, "")]) : threadActivity[Self.tkey(id, th)]
+    }
+    func isActive(_ id: Int, _ th: String) -> Bool {
+        activeKeys.contains(Self.tkey(id, th)) || (th.isEmpty && activeKeys.contains("\(id)"))
+    }
+    private func activityChanged() {
+        var keys = Set(threadActivity.keys)
+        for id in activity.keys { keys.insert("\(id)") }
+        if keys != activeKeys { activeKeys = keys }
+        for b in activityBoxes.values { b.set(activityNow(b.id, b.thread)) }
+    }
     func setActivity(_ id: Int, _ text: String?) {
         if let text {
             guard activity[id]?.text != text else { return }   // то же самое — не дёргаю экраны
@@ -114,7 +155,7 @@ final class AppStore {
     @ObservationIgnored var threadStreaming: [String: String] = [:] {
         didSet { streamsChanged(immediate: threadStreaming.count != oldValue.count) }
     }
-    var threadActivity: [String: (text: String, since: Date)] = [:]
+    @ObservationIgnored var threadActivity: [String: (text: String, since: Date)] = [:] { didSet { activityChanged() } }
     @ObservationIgnored private var threadChats: [String: AgentSession] = [:]
     /// Обсуждения втроём: вкладка → сессии участников (чтобы «Стоп» и закрытие вкладки их гасили).
     var councils: [String: [AgentSession]] = [:]
@@ -356,7 +397,7 @@ final class AppStore {
 
     /// Чат-задача «работает», пока отвечает хоть один из её чатов.
     func chatBusy(_ id: Int) -> Bool {
-        activity[id] != nil || streaming[id] != nil || threadActivity.keys.contains { $0.hasPrefix("\(id)#") }
+        activeKeys.contains("\(id)") || streaming[id] != nil || activeKeys.contains { $0.hasPrefix("\(id)#") }
     }
     func settleChatStatus(_ id: Int) {
         guard let t = task(id), t.status == .running, template(t.templateId)?.stages.isEmpty ?? false, !chatBusy(id) else { return }
@@ -1675,10 +1716,14 @@ final class AppStore {
     func update(_ id: Int, _ f: (inout TaskItem) -> Void) {
         guard let i = taskIndex(id) else { return }
         let before = (tasks[i].status, tasks[i].waitReason)
-        f(&tasks[i])
-        tasks[i].updatedAt = Date()
+        var t = tasks[i]
+        f(&t)
+        // ничего не поменялось — tasks не трогаю: каждая запись перерисовывает все экраны со списками задач
+        // (чат зовёт update на каждом сообщении, переписывая те же движок и модель)
+        guard t != tasks[i] else { return }
+        t.updatedAt = Date()
+        tasks[i] = t
         save()
-        let t = tasks[i]
         if t.status == .waiting && (before.0 != .waiting || before.1 != t.waitReason) {
             // у запросов своё событие «кто и что спросил» — дублировать не нужно
             if !t.isExternal { append(id, FeedEvent(kind: .system, text: "Ждёт тебя: \(t.waitText.prefix(300))")) }

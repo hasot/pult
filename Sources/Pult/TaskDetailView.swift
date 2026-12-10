@@ -150,7 +150,7 @@ struct TaskDetailView: View {
     }
 
     private func threadBusy(_ t: TaskItem, _ th: String) -> Bool {
-        store.threadActivity[AppStore.tkey(t.id, th)] != nil || (th.isEmpty && (store.activity[t.id] != nil || store.streamBox(AppStore.tkey(t.id, "")).active))
+        store.isActive(t.id, th) || (th.isEmpty && store.streamBox(AppStore.tkey(t.id, "")).active)
     }
 
     /// Вкладки чатов задачи: Чат 1, Чат 2… — все в одном worktree, параллельно, любой можно закрыть и переключить в обсуждение.
@@ -476,7 +476,9 @@ struct TaskDetailView: View {
                              : "Новый чат в этой задаче: тот же worktree и ветка, что у остальных чатов. Модель получит всё дело задачи, включая то, что делают остальные чаты.")
                             .font(.system(size: 12)).foregroundStyle(Palette.faint).frame(maxWidth: .infinity).padding(.top, 40)
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    // новая строка «что происходит» — вниз, если я внизу; её текст читает только этот якорь, не весь экран
+                    BottomAnchor(box: store.activityBox(t.id, thread)) { if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        .id("bottom")
                 }
                 .padding(.horizontal, 28).padding(.vertical, 20)
                 .frame(maxWidth: 880).frame(maxWidth: .infinity)
@@ -489,7 +491,6 @@ struct TaskDetailView: View {
                 stickToBottom = true
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            .onChange(of: ((thread.isEmpty ? store.activity[t.id]?.text : nil) ?? store.threadActivity[k]?.text) ?? "") { _, _ in if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: thread) { _, _ in stickToBottom = true; shown = Self.feedPage; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { proxy.scrollTo("bottom", anchor: .bottom) } }
         }
         }
@@ -1025,6 +1026,15 @@ struct ToolGroup: View {
     }
 }
 
+/// Якорь в самом низу ленты; когда меняется «что происходит», зовёт changed (прокрутить вниз).
+private struct BottomAnchor: View {
+    let box: ActivityBox
+    let changed: () -> Void
+    var body: some View {
+        Color.clear.frame(height: 1).onChange(of: box.text ?? "") { _, _ in changed() }
+    }
+}
+
 /// Внизу ленты — что происходит прямо сейчас, со временем: готовлю worktree → запускаю движок → думает → читает файл → пишет ответ.
 struct ActivityRow: View {
     @Environment(AppStore.self) var store
@@ -1033,7 +1043,8 @@ struct ActivityRow: View {
     var thread = ""
 
     var body: some View {
-        let a = thread.isEmpty ? (store.activity[task.id] ?? store.threadActivity[AppStore.tkey(task.id, "")]) : store.threadActivity[AppStore.tkey(task.id, thread)]
+        let box = store.activityBox(task.id, thread)
+        let a = box.text.map { (text: $0, since: box.since ?? Date()) }
         let setup = store.settingUp.contains(task.id) && (thread.isEmpty || a != nil)
         let isFlow = !(store.template(task.templateId)?.stages.isEmpty ?? true)
         let flowRunning = thread.isEmpty && isFlow && a == nil && (task.status == .running || task.status == .queue) && !store.streamBox(AppStore.tkey(task.id, "")).active
