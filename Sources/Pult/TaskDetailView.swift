@@ -17,9 +17,12 @@ struct TaskDetailView: View {
     static let feedPage = 40
     /// Страница задачи (как в Jira) вместо чатов; с доски открывается она.
     @State private var page = false
-    /// Открытие в два кадра: сначала шапка и лента (за ними задачу и открывают), следующим — поле ввода и правая колонка.
+    /// Открытие в три кадра: сначала шапка и лента (за ними задачу и открывают), потом поле ввода, потом правая колонка.
     /// Целиком экран SwiftUI строит одним блоком 100–150 мс; так ни один кадр не дольше ~100 мс, лента видна сразу.
-    @State private var restReady = false
+    /// 0 — шапка и лента, 1 — плюс поле ввода, 2 — плюс правая колонка.
+    @State private var stage = 0
+    private var restReady: Bool { stage >= 1 }
+    private var sideReady: Bool { stage >= 2 }
     /// Последняя высота поля ввода — для заглушки на первый кадр.
     static var composerHeight: CGFloat = 120
     @State private var confirmRemove: [String]? = nil
@@ -75,7 +78,7 @@ struct TaskDetailView: View {
                     if !inspectorHidden {
                         ResizeHandle(width: $inspectorWidth, range: 280...720, grows: -1)
                         Group {
-                            if restReady { sideColumn(t, tpl, roles) } else { Color.clear }
+                            if sideReady { sideColumn(t, tpl, roles) } else { Color.clear }
                         }
                         .frame(width: inspectorWidth)
                         .transition(.move(edge: .trailing))
@@ -112,10 +115,15 @@ struct TaskDetailView: View {
         }
     }
 
-    /// Поле ввода и правая колонка — следующим проходом главного цикла, то есть после того, как кадр с лентой отрисован.
+    /// Поле ввода и правая колонка — следующими проходами главного цикла, после того как кадр с лентой отрисован.
     private func deferRest() {
-        restReady = false
-        DispatchQueue.main.async { restReady = true }
+        stage = 0
+        // по таймеру, а не main.async: блок из очереди успевал выполниться до отрисовки первого кадра, и SwiftUI
+        // строил всё одним блоком 100–120 мс; таймер срабатывает только в следующем проходе цикла, после коммита кадра
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            stage = 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { stage = 2 }
+        }
     }
 
     /// Флоу «Команда»: работа идёт во вкладке обсуждения — открываем сразу её.
