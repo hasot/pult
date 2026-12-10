@@ -51,7 +51,18 @@ extension AppStore {
 
     // MARK: - Ретро на диске
 
+    /// Список ретро из кэша: экран зовёт это несколько раз за проход (и на каждое движение в выборе дат), а без кэша
+    /// каждый вызов — обход папки и чтение всех заметок. Ключ — retroVersion и время изменения папки (заметку добавили/удалили).
     func retroDocs() -> [RetroDoc] {
+        let stamp = (try? FileManager.default.attributesOfItem(atPath: Self.retroDir.path))?[.modificationDate] as? Date
+        if let c = Self.retroDocsCache, c.version == retroVersion, c.stamp == stamp { return c.docs }
+        let docs = scanRetroDocs()
+        Self.retroDocsCache = (retroVersion, stamp, docs)
+        return docs
+    }
+    private static var retroDocsCache: (version: Int, stamp: Date?, docs: [RetroDoc])?
+
+    private func scanRetroDocs() -> [RetroDoc] {
         let dir = Self.retroDir.path
         let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
         let iso = ISO8601DateFormatter()

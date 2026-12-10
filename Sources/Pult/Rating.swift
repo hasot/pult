@@ -243,6 +243,11 @@ extension AppStore {
         let groups = threeOpinionPairs(steps)
         let all = groups.flatMap { $0 }
         guard !all.isEmpty else { return [] }
+        // 201 подгонка по 200 итераций — дорого для body: те же партии — тот же ответ из кэша
+        var h = Hasher()
+        for g in groups { h.combine(g.count); for (a, b, r) in g { h.combine(a); h.combine(b); h.combine(r) } }
+        let key = h.finalize()
+        if let hit = Self.pairCache[key] { return hit }
         let keys = Array(Set(all.flatMap { [$0.0, $0.1] })).sorted()
         func fit(_ pairs: [(String, String, Double)]) -> [String: Double] {
             var p = Dictionary(uniqueKeysWithValues: keys.map { ($0, 1.0) })
@@ -267,12 +272,12 @@ extension AppStore {
         }
         let point = fit(all)
         var boots: [String: [Double]] = [:]
-        var rng = SystemRandomNumberGenerator()
+        var rng = SplitMix(seed: 42)   // с постоянным зерном: интервал не прыгает от перерисовки к перерисовке
         for _ in 0..<200 {
             let sample = (0..<groups.count).flatMap { _ in groups[Int.random(in: 0..<groups.count, using: &rng)] }
             for (k, v) in fit(sample) { boots[k, default: []].append(v) }
         }
-        return keys.map { k in
+        let out = keys.map { k in
             let b = (boots[k] ?? []).sorted()
             let lo = b.isEmpty ? point[k]! : b[Int(Double(b.count) * 0.025)]
             let hi = b.isEmpty ? point[k]! : b[min(b.count - 1, Int(Double(b.count) * 0.975))]
@@ -283,7 +288,11 @@ extension AppStore {
             }
             return PairRating(key: k, elo: point[k]!, low: lo, high: hi, wins: w, losses: l, ties: t)
         }.sorted { $0.elo > $1.elo }
+        if Self.pairCache.count > 32 { Self.pairCache.removeAll() }
+        Self.pairCache[key] = out
+        return out
     }
+    private static var pairCache: [Int: [PairRating]] = [:]
 
     // MARK: - Судья против меня
 
@@ -340,5 +349,18 @@ extension AppStore {
         guard let e = Engine(rawValue: parts.first ?? "") else { return key }
         guard parts.count > 1, !parts[1].isEmpty else { return e.title }
         return e.title + " · " + parts[1]
+    }
+}
+
+/// Генератор с зерном для бутстрепа: один и тот же набор партий — одни и те же интервалы.
+struct SplitMix: RandomNumberGenerator {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
     }
 }

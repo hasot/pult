@@ -51,7 +51,7 @@ struct InboxView: View {
             HStack(spacing: 0) {
                 ScrollView {
                     LazyVStack(spacing: 2) {
-                        ForEach(list) { t in row(t).onTapGesture { selected = t.id } }
+                        ForEach(list) { t in row(t, isSel: (selected ?? list.first?.id) == t.id).onTapGesture { selected = t.id } }
                         if list.isEmpty {
                             Text("Тишина: никто тебя не ждёт").font(.system(size: 13)).foregroundStyle(Palette.muted).padding(40)
                         }
@@ -68,8 +68,8 @@ struct InboxView: View {
         }
     }
 
-    private func row(_ t: TaskItem) -> some View {
-        let isSel = (selected ?? threads.first?.id) == t.id
+    /// isSel — считается один раз в body: threads фильтрует и сортирует все задачи, звать его на каждую строку — N² работы.
+    private func row(_ t: TaskItem, isSel: Bool) -> some View {
         let unread = store.isUnread(t)
         let last = store.lastActivity(t.id)
         let preview: String = t.status == .waiting ? t.waitText : (last.map { ($0.role == "me" ? "я: " : "") + $0.text } ?? t.waitText)

@@ -295,7 +295,7 @@ final class TaskSignals {
             let code = (try? await URLSession.shared.data(for: req)).flatMap { ($0.1 as? HTTPURLResponse)?.statusCode }
             let new = Stand(url: url, code: code, checked: Date())
             let old = stands[t.id]
-            stands[t.id] = new
+            if old?.url != url || old?.code != code { stands[t.id] = new }   // то же самое — значки всех задач не перерисовываю
             if let c = code, c < 400, old?.url == url, (old?.code ?? 500) >= 400 {
                 store.append(t.id, FeedEvent(kind: .system, text: "Стенд поднялся: \(url)"))
                 store.notify(t, "Стенд поднялся: \(url)")

@@ -855,7 +855,15 @@ struct ChatRow: View, Equatable {
                     HStack(spacing: 4) {
                         if let tpl, !tpl.stages.isEmpty { Text(tpl.name).font(.system(size: 10)).foregroundStyle(Palette.faint) }
                         if let n = t.threads?.filter(\.isOpen).count, n > 0 { Text("\(n + 1) \(n + 1 < 5 ? "чата" : "чатов")").font(.system(size: 10)).foregroundStyle(Palette.faint) }
-                        Text(state.0).font(.system(size: 10)).foregroundStyle(state.1).lineLimit(1)
+                        if t.status == .idle || t.status == .backlog, !store.settingUp.contains(t.id) {
+                            // «5 минут назад» само не обновлялось — пересчитываю раз в минуту только эту надпись
+                            let at = lastTouch(t)
+                            TimelineView(.everyMinute) { ctx in
+                                Text(Sidebar.rel.localizedString(for: at, relativeTo: ctx.date)).font(.system(size: 10)).foregroundStyle(state.1).lineLimit(1)
+                            }
+                        } else {
+                            Text(state.0).font(.system(size: 10)).foregroundStyle(state.1).lineLimit(1)
+                        }
                         if let pr = t.reviewPR ?? t.pr ?? t.morePRs?.first {   // есть PR — видно, открыт он, смёржен или закрыт
                             Text("PR #\(pr.number) \(pr.shortStatus)").font(.system(size: 10))
                                 .foregroundStyle(pr.state == "OPEN" && pr.checksFail > 0 ? Palette.danger : pr.color).lineLimit(1)

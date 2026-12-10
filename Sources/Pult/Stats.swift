@@ -103,10 +103,10 @@ extension AppStore {
                 }
                 return (m.values.sorted { $0.usage.total > $1.usage.total }, steps, replies)
             }
-            stats.usage7d = r.usage
-            stats.steps = r.steps
-            stats.replies = r.replies
-            stats.ready = true
+            if stats.usage7d != r.usage { stats.usage7d = r.usage }
+            if stats.steps != r.steps { stats.steps = r.steps }
+            if stats.replies != r.replies { stats.replies = r.replies }
+            if !stats.ready { stats.ready = true }
             statsScheduled = false
         }
     }

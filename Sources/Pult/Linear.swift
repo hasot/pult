@@ -157,10 +157,11 @@ final class LinearSync {
             }
             let mine = Set(all.map(\.id))
             let extra = try await fetchByIds(key, (linkedIds?() ?? []).filter { !mine.contains($0) })
-            viewer = who
-            self.teams = teams
-            issues = all
-            linked = extra
+            // раз в 3 минуты; без изменений — не трогаю, иначе перерисовываются доска и все карточки с Linear
+            if viewer != who { viewer = who }
+            if self.teams != teams { self.teams = teams }
+            if issues != all { issues = all }
+            if linked != extra { linked = extra }
             lastSync = Date()
             error = nil
             saveCache()

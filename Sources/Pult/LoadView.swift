@@ -59,10 +59,11 @@ struct LoadView: View {
     // MARK: графики
 
     private struct Point: Identifiable {
-        let id = UUID()
         let at: Date
         let series: String
         let value: Double
+        /// Постоянный id: с UUID() каждая точка графика была новой при каждом обновлении монитора (раз в 3 с).
+        var id: String { "\(series)@\(at.timeIntervalSinceReferenceDate)" }
     }
 
     private var charts: some View {
@@ -174,7 +175,8 @@ struct LoadView: View {
             if !loads.isEmpty {
                 Button("Закрыть чаты во всех задачах") {
                     var n = 0, busy = 0
-                    for l in loads { if store.chatBusy(l.id) { busy += 1 } else if store.closeAllChats(l.id) { n += 1 } }
+                    store.monitor.sample()   // один обход процессов на все задачи, а не на каждую
+                    for l in loads { if store.chatBusy(l.id) { busy += 1 } else if store.closeAllChats(l.id, sampled: true) { n += 1 } }
                     note = "Закрыл чаты в \(n) задачах — отчёты пишутся в сами задачи." + (busy > 0 ? " Не тронул \(busy) — там агент сейчас работает." : "")
                 }.controlSize(.small)
             }

@@ -95,7 +95,7 @@ struct BoardView: View {
         }
     }
 
-    private var columns: [BoardColumn] {
+    private func columns(_ tasks: [TaskItem]) -> [BoardColumn] {
         if waitingOnly { return [.status(.waiting)] }
         if !teams.isEmpty {
             var cols: [BoardColumn] = []
@@ -109,7 +109,7 @@ struct BoardView: View {
         return cols
     }
 
-    private func items(_ c: BoardColumn) -> [BoardEntry] {
+    private func items(_ c: BoardColumn, _ tasks: [TaskItem]) -> [BoardEntry] {
         switch c {
         case .status(.backlog): return Self.backlogOrder(tasks.filter { $0.status == .backlog }).map { .task($0) }
         case .status(let s): return tasks.filter { $0.status == s || (s == .waiting && $0.status == .stuck) }.map { .task($0) }
@@ -127,13 +127,14 @@ struct BoardView: View {
     }
 
     var body: some View {
+        let tasks = tasks   // фильтр и сортировка всех задач — один раз за проход, а не в каждой колонке и в подзаголовке
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text(title).font(.system(size: 17, weight: .semibold))
                 if !teams.isEmpty {
                     Chip(text: "Linear " + teams.joined(separator: " · "), fg: Color(hex: 0x8B93F8), bg: Color(hex: 0x23253A))
                 }
-                Text(subtitle).font(.system(size: 12)).foregroundStyle(linear.error != nil && !teams.isEmpty ? Palette.danger : Palette.muted).lineLimit(1)
+                Text(subtitle(tasks)).font(.system(size: 12)).foregroundStyle(linear.error != nil && !teams.isEmpty ? Palette.danger : Palette.muted).lineLimit(1)
                 Spacer()
                 if !allTeams.isEmpty && !waitingOnly {
                     Picker("", selection: Binding(get: { pultMode ? 1 : 0 }, set: { setPultMode($0 == 1) })) {
@@ -169,7 +170,7 @@ struct BoardView: View {
             } else {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 16) {
-                        ForEach(columns) { c in column(c) }
+                        ForEach(columns(tasks)) { c in column(c, items(c, tasks)) }
                     }.padding(.horizontal, 24).padding(.vertical, 20)
                 }
             }
@@ -179,7 +180,7 @@ struct BoardView: View {
         .sheet(item: $preview) { i in IssuePreviewSheet(issue: i, start: { preview = nil; DispatchQueue.main.async { newFrom = i } }) }
     }
 
-    private var subtitle: String {
+    private func subtitle(_ tasks: [TaskItem]) -> String {
         let base = teams.isEmpty ? "\(tasks.count) задач · \(store.liveAgents.count) агентов работают"
             : "\(linear.issues(teamKeys: teams).count) в Linear · \(tasks.filter { $0.linear != nil }.count) в разработке · \(store.liveAgents.count) агентов"
         guard !teams.isEmpty else { return base }
@@ -212,8 +213,7 @@ struct BoardView: View {
         }
     }
 
-    private func column(_ c: BoardColumn) -> some View {
-        let list = items(c)
+    private func column(_ c: BoardColumn, _ list: [BoardEntry]) -> some View {
         let (name, dot, color): (String, Color?, Color) = {
             switch c {
             case .status(let s): return (s.title, nil, s == .waiting ? Palette.waiting : Color(hex: 0xB4B9C0))

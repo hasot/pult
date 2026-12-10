@@ -242,11 +242,11 @@ final class AppStore {
     /// Закрыть все чаты задачи: процессы гасятся, по каждому чату с перепиской — отчёт в задачу. Задача и worktree остаются.
     /// Где агент прямо сейчас работает — не трогаю.
     @discardableResult
-    func closeAllChats(_ id: Int) -> Bool {
+    func closeAllChats(_ id: Int, sampled: Bool = false) -> Bool {
         guard let t = task(id), !chatBusy(id), runners[id] == nil, openChatCount(id) > 0 else { return false }
         for th in t.threads ?? [] where th.isOpen { closeThread(id, th.id) }
         closeMainChat(id)
-        sweepTaskProcesses(id)
+        sweepTaskProcesses(id, sampled: sampled)
         enqueueJudge(id)   // чаты закрыты — работа на паузе, судья оценит шаги
         return true
     }
@@ -254,10 +254,12 @@ final class AppStore {
     /// Чаты задачи закрыты — не оставляю от неё ни одного процесса: агенты гасятся вместе с детьми при закрытии сессии,
     /// а здесь — серверы задачи и всё, что работает в её worktree (то, что агент запустил через nohup/& и что пережило его).
     /// Окна терминала и процессы редакторов (VS Code, Cursor, Xcode…), открытые в папке задачи, не трогаю.
-    func sweepTaskProcesses(_ id: Int) {
+    /// sampled — список процессов уже снят в этом же действии (закрытие чатов всего проекта): полный обход процессов
+    /// идёт на главном потоке, на каждую задачу заново он подвешивал интерфейс.
+    func sweepTaskProcesses(_ id: Int, sampled: Bool = false) {
         for s in signals.servers[id] ?? [] { signals.stopServer(s) }
         _ = ServerPolicy.stop(id)
-        monitor.sample()
+        if !sampled { monitor.sample() }
         let snap = monitor.snapshot, par = monitor.parents, me = getpid()
         let set = Set(monitor.taskProcs[id] ?? [])
         func underApp(_ pid: Int32) -> Bool {
@@ -289,13 +291,14 @@ final class AppStore {
     /// То же для всех задач проекта. Возвращает (сколько чатов закрыто, сколько задач пропущено — там идёт работа).
     func closeAllChats(project pid: UUID) -> (chats: Int, tasks: Int, skipped: Int) {
         var chatsN = 0, tasksN = 0, skipped = 0
+        monitor.sample()   // один раз на весь проект; процессы одной задачи не трогают процессы другой
         for t in tasks where t.projectId == pid && t.archivedAt == nil {
             let n = openChatCount(t.id)
             // чаты уже закрыты, а процессы остались (сироты-серверы и node) — тоже убираю
-            if n == 0, !chatBusy(t.id), runners[t.id] == nil, !(monitor.taskProcs[t.id] ?? []).isEmpty { sweepTaskProcesses(t.id); continue }
+            if n == 0, !chatBusy(t.id), runners[t.id] == nil, !(monitor.taskProcs[t.id] ?? []).isEmpty { sweepTaskProcesses(t.id, sampled: true); continue }
             guard n > 0 else { continue }
             if chatBusy(t.id) || runners[t.id] != nil { skipped += 1; continue }
-            if closeAllChats(t.id) { chatsN += n; tasksN += 1 }
+            if closeAllChats(t.id, sampled: true) { chatsN += n; tasksN += 1 }
         }
         return (chatsN, tasksN, skipped)
     }
@@ -1112,7 +1115,7 @@ final class AppStore {
     func loadedFeed(_ id: Int) -> [FeedEvent]? { feedBoxes[id].flatMap { $0.loaded ? $0.events : nil } }
     @ObservationIgnored private let usageMemo = KeyedMemo<Int, [UsageRow]>()
 
-    struct UsageRow: Identifiable { var id: String { key }; let key: String; let engine: String; let model: String; let role: String; var turns: Int; var usage: TurnUsage }
+    struct UsageRow: Identifiable, Equatable { var id: String { key }; let key: String; let engine: String; let model: String; let role: String; var turns: Int; var usage: TurnUsage }
 
     /// Расход по задаче или по всем задачам с даты: по движку · модели · роли.
     /// По одной задаче — помню, пока лента не изменилась (правая панель задачи зовёт это на каждую перерисовку).
