@@ -38,6 +38,22 @@ enum PerfHarness {
 
     @MainActor static func start(_ store: AppStore, open rootOpen: @escaping (Int) -> Void) {
         guard on, let id = openTask else { return }
+        // PULT_PERF_CASE=1: заметка задачи пишется в фоне — проверяю, что case.md появился целиком и главный поток не ждал
+        if env["PULT_PERF_CASE"] != nil {
+            let url = Paths.taskDir(id).appendingPathComponent("case.md")
+            try? FileManager.default.removeItem(at: url)
+            let t0 = Date()
+            CaseFile.write(store: store, taskId: id); CaseFile.write(store: store, taskId: id)   // вторая подряд — первая пропускается
+            let mainMs = Date().timeIntervalSince(t0) * 1000
+            AppStore.io.async { DispatchQueue.main.async {
+                let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+                let events = store.feed(id).filter { $0.kind != .tool }.count
+                print(String(format: "PERF case: на главном %.1f мс, файл %d знаков, шапка %@, событий в ленте %d, записей в файле %d", mainMs, text.count,
+                             text.contains("# #\(id) ") ? "есть" : "НЕТ", events, text.components(separatedBy: "\n**").count - 1))
+                fflush(stdout); exit(0)
+            } }
+            return
+        }
         // PULT_PERF_BARE=1: экран задачи в отдельном окне AppKit со своим NSHostingView, без SwiftUI-каркаса (сайдбар, RootView) —
         // сколько стоит само открытие задачи, если окно собрать на AppKit (переход — замена rootView у хостинга)
         var bareWin: NSWindow?
