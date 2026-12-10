@@ -147,10 +147,6 @@ struct ThreadView: View {
     @Environment(AppStore.self) var store
     let taskId: Int
     @Binding var openTask: Int?
-    @State private var message = ""
-    @State private var engine: Engine = .claude
-    @State private var model = ""
-
     var body: some View {
         if let t = store.task(taskId) {
             let roles = store.roles(for: t)
@@ -192,7 +188,7 @@ struct ThreadView: View {
                         .task(id: taskId) { await store.preloadFeeds([taskId]) }
                     }
                     Divider().overlay(Palette.border)
-                    composer(t)
+                    InboxComposer(task: t)
                 }
                 Divider().overlay(Palette.border)
                 ScrollView {
@@ -227,10 +223,20 @@ struct ThreadView: View {
         .padding(12).background(Color(hex: 0x221E17), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: 0x5A4520)))
     }
+}
 
-    private func composer(_ t: TaskItem) -> some View {
+/// Поле ответа во входящих со своим черновиком: нажатие клавиши перерисовывает только его, а не ленту и правую колонку.
+private struct InboxComposer: View {
+    @Environment(AppStore.self) var store
+    let task: TaskItem
+    @State private var message = ""
+    @State private var engine: Engine = .claude
+    @State private var model = ""
+
+    var body: some View {
+        let t = task
         let answering = t.status == .waiting && [.question, .dispute, .stopped, .error].contains(t.waitReason)
-        return HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: 8) {
             TextField(answering ? "Ответ агентам — флоу продолжится…" : "Сообщение модели — она видит всё дело…", text: $message, axis: .vertical)
                 .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(1...6)
                 .padding(10).background(Palette.card, in: RoundedRectangle(cornerRadius: 10))

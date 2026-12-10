@@ -5,7 +5,6 @@ import SwiftUI
 struct HomeView: View {
     @Environment(AppStore.self) var store
     @Environment(ExtensionsModel.self) var ext
-    @Environment(ProcessMonitor.self) var monitor
     @Binding var screen: Screen
     @Binding var openTask: Int?
     @State private var newChatFor: UUID?
@@ -120,7 +119,7 @@ struct HomeView: View {
                     if !live.isEmpty {
                         HStack(spacing: 4) {
                             ForEach(live) { a in EngineBadge(engine: a.engine, label: "\(a.roleName.lowercased()) · \(a.model)") }
-                            Text(String(format: "CPU %.0f%%", monitor.totals(roots: live.map(\.pid)).cpu)).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
+                            CPUText(pids: live.map(\.pid))
                         }
                     } else if t.status == .idle {
                         Text(Self.rel.localizedString(for: lastTouch(t), relativeTo: Date())).font(.system(size: 11)).foregroundStyle(Palette.faint)
@@ -168,4 +167,13 @@ struct HomeView: View {
 
 func fmt(_ n: Int) -> String {
     n >= 1_000_000 ? String(format: "%.1fM", Double(n) / 1e6) : (n >= 1000 ? String(format: "%.1fk", Double(n) / 1000) : "\(n)")
+}
+
+/// CPU агентов — отдельной вью: монитор обновляется каждые 3 с, и перерисовываться должна эта надпись, а не весь главный экран.
+private struct CPUText: View {
+    @Environment(ProcessMonitor.self) var monitor
+    let pids: [Int32]
+    var body: some View {
+        Text(String(format: "CPU %.0f%%", monitor.totals(roots: pids).cpu)).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
+    }
 }

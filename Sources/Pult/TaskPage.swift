@@ -12,10 +12,8 @@ struct TaskActivityPage: View {
 
     enum Filter: String, CaseIterable { case all = "Все", comments = "Комментарии", chats = "Переписка", history = "История" }
     @State private var filter: Filter = .all
-    @State private var comment = ""
     @State private var expanded: Set<UUID> = []
     @State private var replyTo: UUID?
-    @State private var reply = ""
 
     var body: some View {
         let t = task
@@ -71,17 +69,9 @@ struct TaskActivityPage: View {
     // MARK: комментарий
 
     private func commentBox(_ t: TaskItem) -> some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            Avatar(seed: "pult-me", size: 26)
-            TextField(runningCouncil(t) ? "Комментарий — участники обсуждения получат его в следующем раунде и ответят"
-                                         : "Комментарий к задаче — агенты увидят его в деле задачи; ответить конкретному агенту — «Ответить» у его сообщения",
-                      text: $comment, axis: .vertical)
-                .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(1...8)
-                .padding(10).background(Palette.card, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.border))
-                .onSubmit { send(t) }
-            Button("Комментировать") { send(t) }
-                .disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        CommentBox(placeholder: runningCouncil(t) ? "Комментарий — участники обсуждения получат его в следующем раунде и ответят"
+                                                  : "Комментарий к задаче — агенты увидят его в деле задачи; ответить конкретному агенту — «Ответить» у его сообщения") {
+            store.addComment(t.id, $0)
         }
     }
 
@@ -90,7 +80,7 @@ struct TaskActivityPage: View {
     }
 
     /// Ответ на запись: в обсуждение — комментарием (учтут в раунде или начнут новый круг), в обычный чат — сообщением модели.
-    private func sendReply(_ e: FeedEvent, _ t: TaskItem) {
+    private func sendReply(_ e: FeedEvent, _ t: TaskItem, _ reply: String) {
         let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let th = e.thread ?? ""
@@ -106,12 +96,7 @@ struct TaskActivityPage: View {
             let model = chat?.model ?? t.stageModels?["chat"].map { $0.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? "" } ?? ""
             store.chat(t.id, text: quote, engine: engine, model: model, thread: th, display: "↪ \(FeedRow.author(e, roles)): " + text)
         }
-        reply = ""; replyTo = nil
-    }
-
-    private func send(_ t: TaskItem) {
-        store.addComment(t.id, comment)
-        comment = ""
+        replyTo = nil
     }
 
     // MARK: лента
@@ -196,20 +181,14 @@ struct TaskActivityPage: View {
                         }
                     }
                     if e.kind != .comment && e.kind != .human {
-                        Button(replyTo == e.id ? "Отмена" : "Ответить") { replyTo = replyTo == e.id ? nil : e.id; reply = "" }
+                        Button(replyTo == e.id ? "Отмена" : "Ответить") { replyTo = replyTo == e.id ? nil : e.id }
                     }
                 }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.running).padding(.leading, 34)
                 if replyTo == e.id {
-                    HStack(alignment: .bottom, spacing: 8) {
-                        TextField(t.threads?.first(where: { $0.id == e.thread })?.council == true
-                                  ? "Комментарий в обсуждение — все участники учтут и ответят"
-                                  : "Ответ — уйдёт в «\(chatName(e, t))», модель ответит там", text: $reply, axis: .vertical)
-                            .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(1...6)
-                            .padding(8).background(Palette.bg, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.border))
-                            .onSubmit { sendReply(e, t) }
-                        Button("Отправить") { sendReply(e, t) }.disabled(reply.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }.padding(.leading, 34)
+                    ReplyBox(placeholder: t.threads?.first(where: { $0.id == e.thread })?.council == true
+                             ? "Комментарий в обсуждение — все участники учтут и ответят"
+                             : "Ответ — уйдёт в «\(chatName(e, t))», модель ответит там") { sendReply(e, t, $0) }
+                        .padding(.leading, 34)
                 }
             }
             .padding(12)
@@ -232,6 +211,50 @@ struct TaskActivityPage: View {
         case .waiting, .stuck: Palette.waiting
         case .done: Palette.done
         default: Palette.muted
+        }
+    }
+}
+
+/// Поле комментария со своим текстом: нажатие клавиши перерисовывает только его, не всю ленту «Активность».
+private struct CommentBox: View {
+    let placeholder: String
+    let send: (String) -> Void
+    @State private var comment = ""
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            Avatar(seed: "pult-me", size: 26)
+            TextField(placeholder, text: $comment, axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(1...8)
+                .padding(10).background(Palette.card, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.border))
+                .onSubmit { submit() }
+            Button("Комментировать") { submit() }
+                .disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    private func submit() {
+        guard !comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        send(comment)
+        comment = ""
+    }
+}
+
+/// Ответ на запись ленты — тоже со своим текстом.
+private struct ReplyBox: View {
+    let placeholder: String
+    let send: (String) -> Void
+    @State private var reply = ""
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField(placeholder, text: $reply, axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(1...6)
+                .padding(8).background(Palette.bg, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.border))
+                .onSubmit { send(reply) }
+            Button("Отправить") { send(reply) }.disabled(reply.trimmingCharacters(in: .whitespaces).isEmpty)
         }
     }
 }

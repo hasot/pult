@@ -72,7 +72,7 @@ struct ImageThumb: View {
     var onRemove: (() -> Void)? = nil
 
     var body: some View {
-        let img = NSImage(contentsOfFile: path)
+        let img = Self.thumb(path, height: height)
         ZStack(alignment: .topTrailing) {
             Group {
                 if let img {
@@ -93,5 +93,27 @@ struct ImageThumb: View {
                 }.buttonStyle(.plain).padding(3)
             }
         }
+    }
+
+    /// Уменьшенная копия под высоту показа, из кэша. Раньше body каждый раз читал файл целиком (скриншот — несколько МБ),
+    /// а в поле ввода body идёт на каждое нажатие клавиши.
+    private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.countLimit = 200; return c }()
+
+    static func thumb(_ path: String, height: CGFloat) -> NSImage? {
+        let key = "\(path)@\(Int(height))" as NSString
+        if let img = cache.object(forKey: key) { return img }
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let w = (props?[kCGImagePropertyPixelWidth] as? CGFloat) ?? 1, h = (props?[kCGImagePropertyPixelHeight] as? CGFloat) ?? 1
+        let side = height * 2 * max(1, w / max(h, 1))   // высота показа ×2 (Retina); ширину — по пропорциям
+        let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                                     kCGImageSourceThumbnailMaxPixelSize: min(side, max(w, h))]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        // размер в точках — как у самого файла (с учётом его DPI), иначе раскладка рядом стоящих миниатюр поменяется
+        let pt = 72 / ((props?[kCGImagePropertyDPIWidth] as? CGFloat) ?? 72), k = CGFloat(cg.width) / max(w, 1)
+        let img = NSImage(cgImage: cg, size: NSSize(width: w * pt * k, height: h * pt * k))
+        cache.setObject(img, forKey: key)
+        return img
     }
 }
