@@ -685,6 +685,8 @@ struct Sidebar: View {
 
     private func chatRow(_ t: TaskItem) -> some View {
         ChatRow(task: t, selected: openTask == t.id,
+                facts: .init(unread: store.isUnread(t), touched: lastTouch(t), live: !store.agents(for: t.id).isEmpty,
+                             settingUp: store.settingUp.contains(t.id), template: store.template(t.templateId)),
                 open: { openTask = t.id; store.markSeen(t.id) },
                 archive: { store.archiveAsking(t.id, ask: { confirmArchive = (t.id, $0) }, done: { if openTask == t.id { openTask = nil } }) },
                 rename: { renameText = t.title; renaming = t.id },
@@ -820,28 +822,31 @@ struct ChatRow: View, Equatable {
     @Environment(AppStore.self) var store
     let task: TaskItem
     let selected: Bool
+    /// Всё, что строка берёт из хранилища, — значениями от сайдбара. Если бы body читал store сам, Observation
+    /// перерисовывал бы каждую строку на любое событие в любой задаче, и Equatable ничего бы не давал.
+    struct Facts: Equatable { var unread: Bool; var touched: Date; var live: Bool; var settingUp: Bool; var template: FlowTemplate? }
+    let facts: Facts
     let open: () -> Void
     let archive: () -> Void
     let rename: () -> Void
     let note: (String) -> Void
     @State private var hover = false
 
-    nonisolated static func == (a: ChatRow, b: ChatRow) -> Bool { a.task == b.task && a.selected == b.selected }
-
-    private func lastTouch(_ t: TaskItem) -> Date { max(store.lastActivity(t.id)?.ts ?? t.updatedAt, t.createdAt) }
+    nonisolated static func == (a: ChatRow, b: ChatRow) -> Bool { a.task == b.task && a.selected == b.selected && a.facts == b.facts }
 
     var body: some View {
+        let _ = PerfHarness.count("chatRow")
         let t = task
-        let tpl = store.template(t.templateId)
+        let tpl = facts.template
         let stage = tpl.flatMap { t.currentStage < $0.stages.count ? $0.stages[t.currentStage].name : nil }
         let state: (String, Color) = {
-            if store.settingUp.contains(t.id) { return ("готовлю worktree…", Palette.muted) }
+            if facts.settingUp { return ("готовлю worktree…", Palette.muted) }
             switch t.status {
             case .waiting, .stuck: return ("ждёт тебя", Palette.waiting)
             case .running: return (tpl?.stages.isEmpty ?? true ? "отвечает…" : (stage ?? "работает"), Palette.running)
             case .queue: return ("в очереди", Palette.muted)
             case .done: return ("готово", Palette.done)
-            case .idle, .backlog: return (Sidebar.rel.localizedString(for: lastTouch(t), relativeTo: Date()), Palette.faint)
+            case .idle, .backlog: return (Sidebar.rel.localizedString(for: facts.touched, relativeTo: Date()), Palette.faint)
             }
         }()
         return Button(action: open) {
@@ -850,14 +855,14 @@ struct ChatRow: View, Equatable {
                 VStack(alignment: .leading, spacing: 0) {
                     (Text(t.linear.map { $0.identifier + " " } ?? "").foregroundColor(Color(hex: 0x8B93F8))
                      + Text(t.linear.flatMap { l in t.customTitle == true || !t.title.hasPrefix(l.identifier + " ") ? nil : String(t.title.dropFirst(l.identifier.count + 1)) } ?? t.title))
-                        .font(.system(size: 12, weight: selected || store.isUnread(t) ? .semibold : .regular))
+                        .font(.system(size: 12, weight: selected || facts.unread ? .semibold : .regular))
                         .foregroundStyle(t.status == .done ? Palette.muted : Palette.text).lineLimit(1)
                     HStack(spacing: 4) {
                         if let tpl, !tpl.stages.isEmpty { Text(tpl.name).font(.system(size: 10)).foregroundStyle(Palette.faint) }
                         if let n = t.threads?.filter(\.isOpen).count, n > 0 { Text("\(n + 1) \(n + 1 < 5 ? "чата" : "чатов")").font(.system(size: 10)).foregroundStyle(Palette.faint) }
-                        if t.status == .idle || t.status == .backlog, !store.settingUp.contains(t.id) {
+                        if t.status == .idle || t.status == .backlog, !facts.settingUp {
                             // «5 минут назад» само не обновлялось — пересчитываю раз в минуту только эту надпись
-                            let at = lastTouch(t)
+                            let at = facts.touched
                             TimelineView(.everyMinute) { ctx in
                                 Text(Sidebar.rel.localizedString(for: at, relativeTo: ctx.date)).font(.system(size: 10)).foregroundStyle(state.1).lineLimit(1)
                             }
@@ -879,8 +884,8 @@ struct ChatRow: View, Equatable {
                     .help("Закрыть задачу: удалить worktree, остановить модели и сервер. История, ветка и PR останутся — задача будет в «Истории»")
                 } else {
                     TaskBadges(task: t, compact: true)
-                    if !store.agents(for: t.id).isEmpty { Image(systemName: "bolt.fill").font(.system(size: 9)).foregroundStyle(Palette.running) }
-                    if store.isUnread(t) { Circle().fill(Palette.running).frame(width: 6, height: 6) }
+                    if facts.live { Image(systemName: "bolt.fill").font(.system(size: 9)).foregroundStyle(Palette.running) }
+                    if facts.unread { Circle().fill(Palette.running).frame(width: 6, height: 6) }
                 }
             }
             .padding(.leading, 34).padding(.trailing, 8).padding(.vertical, 4)
