@@ -101,14 +101,29 @@ enum CaseFile {
     }
 
     /// Имя заметки задачи в волте (без .md) — на неё ссылается «Рейтинг моделей».
-    static func noteName(_ t: TaskItem) -> String {
+    nonisolated static func noteName(_ t: TaskItem) -> String {
         "\(t.id) — \(t.title.replacingOccurrences(of: "/", with: "-").prefix(60))"
     }
 
     /// Пишет/обновляет markdown-заметку задачи: case.md в папке задачи (её читают агенты) и копию в волте.
+    /// На главном потоке только снимок данных; сборка markdown и запись — в очереди io (лента бывает в тысячи событий,
+    /// а это зовётся на каждом сообщении и ответе). Очередь последовательная: запись, которую ещё не начали,
+    /// пропускается, если следом поставили новую для той же задачи.
     static func write(store: AppStore, taskId: Int) {
         guard let t = store.task(taskId), let tpl = store.template(t.templateId) else { return }
         let pname = store.project(t.projectId)?.name ?? "без проекта"
+        let roles = store.roles(for: t)
+        let feed = store.feed(taskId)
+        let gen = writeGen.withLock { g -> Int in g[taskId, default: 0] += 1; return g[taskId]! }
+        AppStore.io.async {
+            guard writeGen.withLock({ $0[taskId] }) == gen else { return }
+            render(t, tpl, pname, roles, feed)
+        }
+    }
+
+    private nonisolated static let writeGen = Locked<[Int: Int]>([:])
+
+    private nonisolated static func render(_ t: TaskItem, _ tpl: FlowTemplate, _ pname: String, _ roles: [String: AgentRole], _ feed: [FeedEvent]) {
         let dir = Paths.vaultTasks + "/" + pname
         let inVault = FileManager.default.fileExists(atPath: Paths.vault)
         if inVault { try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true) }
@@ -116,7 +131,6 @@ enum CaseFile {
         for old in (inVault ? (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] : []) where old.hasPrefix("\(t.id) — ") && dir + "/" + old != file {
             try? FileManager.default.removeItem(atPath: dir + "/" + old)   // название сменилось — заметка одна
         }
-        let roles = store.roles(for: t)
         let df = DateFormatter()
         df.dateFormat = "dd.MM HH:mm"
 
@@ -153,7 +167,7 @@ enum CaseFile {
         ## Лента
 
         """
-        for e in store.feed(taskId) where e.kind != .tool {
+        for e in feed where e.kind != .tool {
             let who: String
             switch e.kind {
             case .human: who = "я"
@@ -172,7 +186,7 @@ enum CaseFile {
     }
 
     /// Средняя оценка каждой модели в задаче — свойствами заметки (для Bases и поиска).
-    private static func scoreProps(_ t: TaskItem) -> String {
+    private nonisolated static func scoreProps(_ t: TaskItem) -> String {
         let all = t.scores ?? []
         guard !all.isEmpty else { return "" }
         let groups: [String: [StepScore]] = Dictionary(grouping: all, by: \.engine)
@@ -186,7 +200,7 @@ enum CaseFile {
     }
 
     /// Раздел «Оценки»: шаг, модель, оценка судьи (или моя), почему.
-    private static func scoresSection(_ t: TaskItem) -> String {
+    private nonisolated static func scoresSection(_ t: TaskItem) -> String {
         let all = (t.scores ?? []).sorted { $0.ts < $1.ts }
         guard !all.isEmpty || t.judgeError != nil else { return "" }
         let cell = { (x: String) in x.replacingOccurrences(of: "|", with: "/").replacingOccurrences(of: "\n", with: " ") }
@@ -201,4 +215,12 @@ enum CaseFile {
         if let e = t.judgeError { md += "\n_Судья не смог оценить часть шагов: \(cell(e))_\n" }
         return md + "\n"
     }
+}
+
+/// Значение под замком — для счётчиков, которые трогают и главный поток, и очередь io.
+final class Locked<T>: @unchecked Sendable {
+    private var value: T
+    private let lock = NSLock()
+    init(_ v: T) { value = v }
+    func withLock<R>(_ f: (inout T) -> R) -> R { lock.lock(); defer { lock.unlock() }; return f(&value) }
 }
