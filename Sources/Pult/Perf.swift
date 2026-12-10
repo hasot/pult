@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 import AppKit
 
@@ -35,8 +36,23 @@ enum PerfHarness {
 
     private static let words = "Проверил компонент и нашёл, где ломается гидрация: **PurchaseWidget** монтируется дважды, потому что `useMediaQuery` на сервере отдаёт false, а на клиенте true. Исправление — один экземпляр и CSS-брейкпоинты вместо условного рендера.\n\n- первый пункт списка с `кодом`\n- второй пункт, чуть длиннее, чтобы переносился на новую строку в ленте\n\n| файл | строк |\n|---|---:|\n| widget.tsx | 120 |\n| page.tsx | 48 |\n\n".split(separator: " ").map(String.init)
 
-    @MainActor static func start(_ store: AppStore, open: @escaping (Int) -> Void) {
+    @MainActor static func start(_ store: AppStore, open rootOpen: @escaping (Int) -> Void) {
         guard on, let id = openTask else { return }
+        // PULT_PERF_BARE=1: экран задачи в отдельном окне AppKit со своим NSHostingView, без SwiftUI-каркаса (сайдбар, RootView) —
+        // сколько стоит само открытие задачи, если окно собрать на AppKit (переход — замена rootView у хостинга)
+        var bareWin: NSWindow?
+        let open: (Int) -> Void = env["PULT_PERF_BARE"] != "1" ? rootOpen : { tid in
+            guard tid >= 0 else { return }
+            let v = AnyView(TaskDetailView(taskId: tid, start: store.startView(tid), close: {}).id(tid)
+                .environment(store).environment(store.monitor).environment(store.services).environment(store.linear)
+                .environment(store.requests).environment(store.ext).environment(store.signals).preferredColorScheme(.dark))
+            if let hv = bareWin?.contentView as? NSHostingView<AnyView> { hv.rootView = v; return }
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 900), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: v)
+            w.orderFrontRegardless()
+            bareWin = w
+        }
         if let b = ProcessTree.bsdInfo(getpid()) {
             let started = Double(b.pbi_start_tvsec) + Double(b.pbi_start_tvusec) / 1e6
             print(String(format: "PERF launch: %.0f мс от старта процесса до первого кадра", (Date().timeIntervalSince1970 - started) * 1000))
