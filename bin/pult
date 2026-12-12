@@ -3,6 +3,7 @@
 
   pult task create --project my-app --template review-pr --title "PR #1241" [--body "..."] [--source slack] [--wait-id]
   pult task create --project my-app --backlog [--lane "Оплата"] --title "..." [--body "..."]   — карточка бэклога: без worktree и агентов
+  pult task create --project "Без проекта" --template chat --title "..."   — чат без проекта, в ~/Downloads (без git и worktree)
 
 Кладёт JSON во входящие Пульта (~/Library/Application Support/Pult/inbox); Пульт подхватывает за ~5 сек.
 --wait-id ждёт и печатает id созданной задачи.

@@ -504,12 +504,19 @@ struct NewTaskSheet: View {
 
     private var isChat: Bool { store.template(templateId)?.stages.isEmpty ?? true }
 
+    /// «Без проекта» в списке, пока такого проекта ещё нет: заводится при создании чата (AppStore.looseProjectId).
+    static let looseTag = UUID(uuidString: "00000000-0000-0000-0000-00000000D0A1")!
+    private var looseId: UUID { store.looseProject?.id ?? Self.looseTag }
+    private var isLoose: Bool { projectId == looseId }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Новый чат").font(.system(size: 17, weight: .semibold))
                 Picker("", selection: $projectId) {
-                    ForEach(store.projects) { p in Text(p.name).tag(Optional(p.id)) }
+                    Text("Без проекта · ~/Downloads").tag(Optional(looseId))
+                    Divider()
+                    ForEach(store.projects.filter { $0.path != AppStore.loosePath }) { p in Text(p.name).tag(Optional(p.id)) }
                 }.labelsHidden().frame(width: 240)
                 Spacer()
                 Toggle("Задача из Linear", isOn: $withLinear).toggleStyle(.switch).controlSize(.small)
@@ -519,7 +526,8 @@ struct NewTaskSheet: View {
                 .scrollContentBackground(.hidden).padding(8).background(Palette.card, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(alignment: .topLeading) {
                     if text.isEmpty {
-                        Text(isChat ? "Что делаем? Первое сообщение модели — она работает в своём worktree этого проекта"
+                        Text(isLoose ? "Что делаем? Первое сообщение модели — она работает в папке «Загрузки», без проекта"
+                             : isChat ? "Что делаем? Первое сообщение модели — она работает в своём worktree этого проекта"
                                     : "Задание агентам (необязательно, если выбрана задача из Linear)")
                             .font(.system(size: 14)).foregroundStyle(Palette.faint).padding(14).allowsHitTesting(false)
                     }
@@ -536,7 +544,7 @@ struct NewTaskSheet: View {
                 }
                 Spacer()
             }
-            Text((store.template(templateId)?.summary ?? "") + " · своё worktree и ветка, env и пакеты ставятся сами, свой порт для dev-сервера.")
+            Text((store.template(templateId)?.summary ?? "") + (isLoose ? " · папка ~/Downloads, без git и worktree: файлы, которые модель создаст, окажутся в «Загрузках»." : " · своё worktree и ветка, env и пакеты ставятся сами, свой порт для dev-сервера."))
                 .font(.system(size: 11)).foregroundStyle(Palette.faint)
             HStack {
                 Spacer()
@@ -548,7 +556,7 @@ struct NewTaskSheet: View {
         }
         .padding(22).frame(width: 680)
         .onAppear {
-            projectId = defaultProject ?? store.projects.first?.id
+            projectId = defaultProject == Self.looseTag ? looseId : (defaultProject ?? store.projects.first?.id)
             if let p = preset { withLinear = true; pick(p); templateId = store.suggestedTemplate(estimate: p.estimate, projectId: projectId ?? UUID()) }
         }
     }
@@ -637,7 +645,8 @@ struct NewTaskSheet: View {
     }
 
     private func create() {
-        guard let pid = projectId else { return }
+        guard var pid = projectId else { return }
+        if pid == Self.looseTag { pid = store.looseProjectId() }
         let msg = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let firstLine = msg.split(separator: "\n").first.map(String.init) ?? "Чат"
         let id: Int

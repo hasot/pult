@@ -801,6 +801,21 @@ final class AppStore {
         save()
     }
 
+    /// Чаты без проекта — в «Загрузках»: там лежит то, с чем обычно приходишь (скачанный файл, выгрузка, скрин).
+    /// Это обычный проект без git (модель работает прямо в папке, без worktree и ветки); заводится при первом таком чате.
+    static let looseName = "Без проекта"
+    nonisolated static var loosePath: String { Paths.home + "/Downloads" }
+
+    var looseProject: Project? { projects.first { $0.path == Self.loosePath } }
+
+    func looseProjectId() -> UUID {
+        if let p = looseProject { return p.id }
+        let p = Project(name: Self.looseName, path: Self.loosePath, colorIndex: projects.count % Palette.projects.count, defaultTemplate: "chat")
+        projects.append(p)
+        save()
+        return p.id
+    }
+
     // MARK: - Папки проектов и порядок (сайдбар, перетаскивание)
 
     var groups: [String] = []
@@ -1298,7 +1313,7 @@ final class AppStore {
             }
             if !r.isGit {
                 update(id) { $0.worktree = repo }
-                append(id, FeedEvent(kind: .system, text: "Папка проекта не git — работаем прямо в ней, без worktree"))
+                append(id, FeedEvent(kind: .system, text: repo == Self.loosePath ? "Чат без проекта — работаем в папке «Загрузки»" : "Папка проекта не git — работаем прямо в ней, без worktree"))
             } else if r.code == 0 {
                 update(id) { $0.worktree = r.wt; $0.branch = r.branch; $0.baseRef = r.base }
                 append(id, FeedEvent(kind: .system, text: "Создано worktree \(r.wt) · ветка \(r.branch)"))
@@ -1976,7 +1991,8 @@ final class AppStore {
                 continue
             }
             let pname = o["project"] as? String ?? ""
-            guard let p = projects.first(where: { $0.name == pname || $0.path == pname || $0.name.hasPrefix(pname) }) else {
+            let loose = pname == Self.looseName || pname.expandingTilde == Self.loosePath   // чат без проекта — заводится при первом
+            guard let p = loose ? project(looseProjectId()) : projects.first(where: { $0.name == pname || $0.path == pname || $0.name.hasPrefix(pname) }) else {
                 lastError = "Входящая задача: проект «\(pname)» не найден"
                 continue
             }

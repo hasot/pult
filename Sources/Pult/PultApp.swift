@@ -428,6 +428,7 @@ struct Sidebar: View {
                         SectionTitle(text: "Проекты и чаты")
                         Spacer()
                         Menu {
+                            Button("Чат без проекта (в «Загрузках»)…") { newChatFor = NewTaskSheet.looseTag }
                             Button("Добавить проект…") { addProject() }
                             Button("Новая папка…") { askGroup = GroupAsk(mode: .create) }
                         } label: { Image(systemName: "plus.circle").font(.system(size: 12)) }
