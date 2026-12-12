@@ -22,10 +22,12 @@ struct HomeView: View {
                     Text("Рабочее место").font(.system(size: 22, weight: .semibold))
                     Spacer()
                     Menu {
-                        ForEach(store.projects) { p in Button(p.name) { newChatFor = p.id } }
+                        Button("Без проекта · в «Загрузках»") { newChatFor = NewTaskSheet.looseTag }
+                        Divider()
+                        ForEach(store.projects.filter { $0.path != AppStore.loosePath }) { p in Button(p.name) { newChatFor = p.id } }
                     } label: {
                         Label("Новый чат", systemImage: "plus").font(.system(size: 13, weight: .semibold))
-                    }.menuStyle(.borderedButton).fixedSize().disabled(store.projects.isEmpty)
+                    }.menuStyle(.borderedButton).fixedSize()
                 }
 
                 // что у меня есть
