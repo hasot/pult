@@ -14,6 +14,8 @@ enum PerfHarness {
     /// PULT_PERF_STEALTH=1: окно почти прозрачное (alpha 0.01 — macOS его рисует, глазу не видно), не ловит мышь,
     /// не активируется и стоит на экране без курсора — замер не мешает тому, кто работает за Маком.
     static let stealth = on && env["PULT_PERF_STEALTH"] == "1"
+    /// PULT_PERF_WIDTH=1200: ширина окна замера (по умолчанию 1440) — узкое окно, где шапка задачи не помещается.
+    static let width = CGFloat(Double(env["PULT_PERF_WIDTH"] ?? "") ?? 1440)
 
     /// Каждое новое окно — сразу прозрачным и сквозным, до первого показа.
     @MainActor static func hideWindows() {
@@ -25,7 +27,7 @@ enum PerfHarness {
                 w.hasShadow = false
                 let mouse = NSEvent.mouseLocation
                 if let s = NSScreen.screens.first(where: { !NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main {
-                    w.setFrame(NSRect(x: s.visibleFrame.minX + 40, y: s.visibleFrame.maxY - 900 - 40, width: 1440, height: 900), display: false)
+                    w.setFrame(NSRect(x: s.visibleFrame.minX + 40, y: s.visibleFrame.maxY - 900 - 40, width: width, height: 900), display: false)
                 }
             }
         }
@@ -216,7 +218,7 @@ enum PerfHarness {
         // окно всегда видно и одного размера: перекрытое окно macOS не рисует, и замер вышел бы заниженным
         if let w = NSApp.windows.first(where: { $0.isVisible }) ?? NSApp.windows.first, let screen = NSScreen.main {
             w.level = .floating
-            if !stealth { w.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 900 - 40, width: 1440, height: 900), display: true) }
+            if !stealth { w.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 900 - 40, width: width, height: 900), display: true) }
             w.orderFrontRegardless()
         }
         let watchdog = Watchdog()
