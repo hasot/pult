@@ -15,6 +15,7 @@ struct TaskDetailView: View {
     /// вешала Пульт на раскладке при каждом новом шаге агента.
     @State private var shown = Self.feedPage
     static let feedPage = 40
+    @MainActor static var driftPending = false
     /// Страница задачи (как в Jira) вместо чатов; с доски открывается она.
     @State private var page = false
     /// Открытие в три кадра: сначала шапка и лента (за ними задачу и открывают), потом поле ввода, потом правая колонка.
@@ -491,7 +492,18 @@ struct TaskDetailView: View {
                 .padding(.horizontal, 28).padding(.vertical, 20)
                 .frame(maxWidth: 880).frame(maxWidth: .infinity)
             }
-            .trackBottom($stickToBottom) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .trackBottom($stickToBottom) {
+                // доводка — следующим проходом и одна на проход: прокрутка внутри обновления геометрии снова меняла геометрию
+                // (ленивая лента переоценивает высоты), и SwiftUI крутил это в одном обновлении, не возвращаясь к событиям
+                guard !Self.driftPending else { return }
+                Self.driftPending = true
+                DispatchQueue.main.async {
+                    Self.driftPending = false
+                    guard stickToBottom else { return }
+                    PerfHarness.count("drift")
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
             .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: mine.count) { _, _ in
                 // своё сообщение — всегда вниз; ответы и действия модели — только если я и так внизу
@@ -1446,20 +1458,42 @@ struct MarkdownTable: View {
 
 private extension View {
     /// Лента прокручена до низа (с запасом 80 pt)? На macOS 14 — считаем, что да (прежнее поведение).
-    /// «Не внизу» — только когда прокрутили вверх. Если контент вырос под нами (ленивая лента уточнила оценки высот
-    /// строк, пришла новая запись), а лента была внизу — drift() возвращает её вниз, а не бросает посередине.
+    /// «Не внизу» — как только я сам листаю вверх (колесо или трекпад: фаза прокрутки interacting/decelerating), даже у
+    /// самого низа. Раньше в зоне 80 pt лента оставалась «внизу», и каждый кусок идущего ответа возвращал её вниз — медленной
+    /// прокруткой из этой зоны было не выбраться. Без меня смещение тоже меняется (ленивая лента уточняет высоты строк),
+    /// поэтому по одной геометрии «я листаю» не определить. Вернуться «вниз» — докрутить до низа (последние 80 pt).
+    /// Если контент вырос под нами (новая запись, уточнились высоты), а лента была внизу — drift() возвращает её вниз.
     @ViewBuilder func trackBottom(_ atBottom: Binding<Bool>, drift: @escaping () -> Void) -> some View {
         if #available(macOS 15.0, *) {
-            onScrollGeometryChange(for: BottomGap.self) { g in
-                BottomGap(offset: g.contentOffset.y, gap: g.contentSize.height - g.contentOffset.y - g.containerSize.height)
-            } action: { old, new in
-                if new.gap <= 80 { if !atBottom.wrappedValue { atBottom.wrappedValue = true } }
-                else if new.offset < old.offset - 0.5 { atBottom.wrappedValue = false }
-                else if atBottom.wrappedValue { drift() }
-            }
+            modifier(BottomTracker(atBottom: atBottom, drift: drift))
         } else {
             self
         }
+    }
+}
+
+@available(macOS 15.0, *)
+private struct BottomTracker: ViewModifier {
+    @Binding var atBottom: Bool
+    let drift: () -> Void
+    @State private var userScrolling = false
+    /// Колесо мыши (не трекпад) проходит фазы interacting → idle за одно событие — сдвиг ленты приходит уже после idle.
+    @State private var userScrolledAt = Date.distantPast
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollPhaseChange { _, phase in
+                userScrolling = phase == .interacting || phase == .decelerating
+                if userScrolling { userScrolledAt = Date(); PerfHarness.count("userScroll") }
+            }
+            .onScrollGeometryChange(for: BottomGap.self) { g in
+                BottomGap(offset: g.contentOffset.y, gap: g.contentSize.height - g.contentOffset.y - g.containerSize.height)
+            } action: { old, new in
+                let userScrolling = userScrolling || Date().timeIntervalSince(userScrolledAt) < 0.3
+                if userScrolling && new.offset < old.offset - 0.5 { if atBottom { atBottom = false } }
+                else if new.gap <= 80 { if !atBottom && (userScrolling || new.gap <= 1) { atBottom = true } }
+                else if atBottom { drift() }
+            }
     }
 }
 

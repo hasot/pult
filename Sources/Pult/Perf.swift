@@ -110,7 +110,7 @@ enum PerfHarness {
                     print(String(format: "PERF open: до первого кадра %.0f мс, до ленты %.0f мс, худшее подвисание %.0f мс, всего занят %.0f мс", first * 1000, full * 1000, r.max * 1000, r.total * 1000))
                     if env["PULT_PERF_INTERACT"] != nil { interact() }
                     if env["PULT_PERF_TYPE"] != nil { return typing() }
-                    if env["PULT_PERF_SCROLL"] != nil { return scrolling() }
+                    if env["PULT_PERF_SCROLL"] != nil { return scrolling(store, id) }
                     run(store, id)
                 }
             }
@@ -186,27 +186,59 @@ enum PerfHarness {
 
     /// PULT_PERF_SCROLL=1: чтение назад — лента уезжает вверх на 60 pt каждые 16 мс, 3 с: подвисания, CPU, сколько строк собрано.
     /// Колесо в неключевом окне замера прокрутка не берёт, поэтому двигаю видимую область напрямую — ленте это то же самое.
-    @MainActor private static func scrolling() {
+    /// PULT_PERF_SCROLL=live: как читают, пока модель работает — от низа вверх колесом по 6 pt каждые 16 мс 5 с, а в задаче идёт ответ
+    /// и вызовы инструментов; «утянуло вниз» — сколько раз лента сама уехала вниз против прокрутки. Колесо доходит только до
+    /// видимого окна — без PULT_PERF_STEALTH.
+    /// PULT_PERF_SCROLL=follow: то же, но ленту не трогаю — она должна сама ехать за ответом (худший и последний отрыв от низа).
+    @MainActor private static func scrolling(_ store: AppStore, _ id: Int) {
         guard let w = NSApp.windows.first(where: { $0.isVisible }), let root = w.contentView else { return print("SCROLL нет окна") }
         func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
         // лента — прокрутка, в которой ответы модели (RichTextView), а без них (PULT_SWIFTUI_TEXT) — с самым высоким документом
         let svs = all(root).compactMap { $0 as? NSScrollView }.filter { $0.documentView != nil }
         guard let sv = svs.first(where: { s in all(s).contains { $0 is RichTextView } }) ?? svs.max(by: { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }) else { print("SCROLL нет ленты"); exit(1) }
+        let follow = env["PULT_PERF_SCROLL"] == "follow", live = follow || env["PULT_PERF_SCROLL"] == "live"
+        let step: CGFloat = follow ? 0 : live ? 6 : 60, ticks = live ? 300 : 190
+        var worstGap: CGFloat = 0
+        func gap() -> CGFloat { (sv.documentView?.frame.height ?? 0) - sv.contentView.bounds.maxY }
         let y0 = sv.contentView.bounds.origin.y, cpu0 = cpuSeconds(), wd = Watchdog(), r0 = renders
         wd.start()
-        var n = 0
+        var n = 0, wi = 0, pulled = 0, pulledPt: CGFloat = 0
+        var set = y0
+        if live { store.setActivity(id, "Думает") }
         Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { timer in
             MainActor.assumeIsolated {
                 n += 1
-                let y = max(0, sv.contentView.bounds.origin.y - 60)
-                sv.contentView.scroll(to: NSPoint(x: sv.contentView.bounds.origin.x, y: y))
-                sv.reflectScrolledClipView(sv.contentView)
-                guard n >= 190 else { return }
+                let cur = sv.contentView.bounds.origin.y
+                if cur > set + 20 { pulled += 1; pulledPt += cur - set }
+                if live {
+                    var chunk = ""
+                    for _ in 0..<2 { chunk += words[wi % words.count] + " "; wi += 1 }
+                    store.stream(id, role: "chat", chunk)
+                    if n % 15 == 0 { store.append(id, FeedEvent(kind: .tool, role: "chat", text: "Read src/components/File\(n).tsx")); store.setActivity(id, "Read File\(n).tsx") }
+                    if n % 60 == 0 { store.breakStream(id) }
+                }
+                if follow { worstGap = max(worstGap, n > 30 ? gap() : 0); set = cur } else if live {
+                    // как колесо: событие прямо в окно над лентой (у неключевого окна иначе не прокрутить) — SwiftUI видит,
+                    // что листаю я (фаза прокрутки), а не лента сама сдвинулась
+                    set = max(0, cur - step)
+                    let p = sv.convert(NSPoint(x: sv.bounds.midX, y: sv.bounds.midY), to: nil)
+                    if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(step), wheel2: 0, wheel3: 0) {
+                        cg.location = CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - p.y)
+                        // невидимое окно замера не ловит мышь — пропускаю только это событие, синхронно
+                        if let e = NSEvent(cgEvent: cg), let win = sv.window { let ig = win.ignoresMouseEvents; win.ignoresMouseEvents = false; win.sendEvent(e); win.ignoresMouseEvents = ig }
+                    }
+                } else {
+                    set = max(0, cur - step)
+                    sv.contentView.scroll(to: NSPoint(x: sv.contentView.bounds.origin.x, y: set))
+                    sv.reflectScrolledClipView(sv.contentView)
+                }
+                guard n >= ticks else { return }
                 timer.invalidate()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                     let r = wd.stop(quiet: true), cpu = cpuSeconds() - cpu0
-                    print(String(format: "PERF scroll: прокручено %.0f pt за 3 с, cpu=%.2fs, подвисаний>50мс=%d >100мс=%d, max=%.0fms; строк собрано %d",
-                                 y0 - sv.contentView.bounds.origin.y, cpu, r.over50, r.over100, r.max * 1000, renders["feedRow", default: 0] - r0["feedRow", default: 0]))
+                    if follow { print(String(format: "PERF follow: до низа в конце %.0f pt, худший отрыв %.0f pt (после первой половины секунды)", gap(), worstGap)) }
+                    print(String(format: "PERF scroll: прокручено %.0f pt из %.0f, cpu=%.2fs, подвисаний>50мс=%d >100мс=%d, max=%.0fms; строк собрано %d; утянуло вниз %d раз на %.0f pt; доводок вниз %d; листаю сам %d",
+                                 y0 - sv.contentView.bounds.origin.y, step * CGFloat(ticks), cpu, r.over50, r.over100, r.max * 1000, renders["feedRow", default: 0] - r0["feedRow", default: 0], pulled, pulledPt, renders["drift", default: 0] - r0["drift", default: 0], renders["userScroll", default: 0] - r0["userScroll", default: 0]))
                     fflush(stdout); exit(0)
                 }
             }
