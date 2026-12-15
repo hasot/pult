@@ -6,6 +6,18 @@ enum Catalog {
 
     // MARK: - Templates
 
+    /// Финал флоу «Ревью PR»: принятые критиком замечания уходят в PR одним ревью — approve или request changes.
+    static let publishReviewInstruction = """
+    Опубликуй в PR итог ревью, принятый критиком, одним ревью GitHub. Код не меняй.
+    1. `gh pr view <N> --json state,headRefOid,author` и `gh api user -q .login`. Если PR закрыт или смёржен — ничего не публикуй, так и напиши.
+    2. Есть хотя бы один BLOCKER или CRITICAL → event REQUEST_CHANGES: на каждое такое замечание inline-комментарий на его файл и строку из diff (`path`, `line`, `side: RIGHT`), текст — «**BLOCKER**/**CRITICAL**: суть и что исправить». IMPORTANT и MINOR — тоже inline, с пометкой уровня, они не блокируют.
+    3. BLOCKER и CRITICAL нет → event APPROVE. IMPORTANT и MINOR, если есть, — inline-комментариями с пометкой уровня.
+    4. Общий комментарий ревью (`body`) в конце: вердикт одной строкой («Всё ок, апрув» или «Нужны правки: N блокеров/критичных»), что проверено (тесты, линт, CI), список замечаний по уровням.
+    5. Публикуй одним запросом: `gh api repos/{owner}/{repo}/pulls/<N>/reviews -X POST --input review.json` с `commit_id` = headRefOid, `event`, `body`, `comments`. Строка комментария должна попадать в diff PR, иначе GitHub отклонит весь запрос — такие замечания перенеси в `body`.
+    6. PR твой (author = текущий login) — GitHub не даст APPROVE/REQUEST_CHANGES: публикуй с event COMMENT и напиши об этом.
+    В ответе — ссылка на опубликованное ревью и выбранный event.
+    """
+
     static let defaultTemplates: [FlowTemplate] = [
         FlowTemplate(id: "chat", name: "Чат", summary: "без флоу — работаешь с моделью сам, флоу можно запустить позже", stages: []),
         FlowTemplate(id: "team-claude", name: "Команда: ведёт Claude", summary: "Claude делает, Codex и Gemini оценивают, предлагают правки и критикуют друг друга — до согласия", stages: [], lead: "claude"),
@@ -37,10 +49,11 @@ enum Catalog {
             FlowStage(id: "critic", name: "Критик", role: "critic", kind: "review", reviews: "study", maxRounds: 2),
             FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
         ]),
-        FlowTemplate(id: "review-pr", name: "Ревью PR", summary: "Для слушателя Slack: ревью PR → итог", writesCode: false, stages: [
+        FlowTemplate(id: "review-pr", name: "Ревью PR", summary: "Для слушателя Slack: ревью PR → approve/request changes в GitHub → итог", writesCode: false, stages: [
             FlowStage(id: "review", name: "Ревью PR", role: "reviewer",
                       instruction: "Сделай ревью указанного PR (gh pr diff/view). Найди BLOCKER/CRITICAL/IMPORTANT/MINOR с файлом и строкой."),
             FlowStage(id: "critic", name: "Проверка замечаний", role: "critic", kind: "review", reviews: "review", maxRounds: 2),
+            FlowStage(id: "publish", name: "Публикация ревью", role: "reviewer", instruction: Self.publishReviewInstruction),
             FlowStage(id: "summary", name: "Итог", role: "scribe", kind: "summary"),
         ]),
         FlowTemplate(id: "analysis", name: "Анализ задачи", summary: "Для слушателя Slack: что происходит в задаче, декомпозиция", writesCode: false, stages: [
