@@ -375,6 +375,17 @@ struct LoadView: View {
                     ), in: 1...8).font(.system(size: 12)).fixedSize()
                 }.padding(.horizontal, 14).padding(.vertical, 4)
             }
+            // движки, упёршиеся в лимит: этапы флоу до сброса идут на другом движке
+            ForEach(Engine.allCases.filter { store.limitedUntil($0) != nil }) { e in
+                HStack {
+                    Image(systemName: "gauge.with.dots.needle.100percent").foregroundStyle(Palette.waiting).frame(width: 10)
+                    Text("\(e.title): кончился лимит — до \(store.limitedUntil(e)!.formatted(date: .abbreviated, time: .shortened)) этапы флоу идут на другой модели")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Button("Лимит есть") { store.clearLimit(e) }.font(.system(size: 12))
+                        .help("Снять отметку: \(e.title) снова будет брать свои этапы")
+                }.padding(.horizontal, 14).padding(.vertical, 4)
+            }
         } trailing: { EmptyView() }
     }
 

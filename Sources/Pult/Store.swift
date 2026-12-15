@@ -68,6 +68,8 @@ final class AppStore {
     var projects: [Project] = []
     var tasks: [TaskItem] = []
     var templates: [FlowTemplate] = []
+    /// Движки, упёршиеся в лимит, и до какого времени их не звать (limits.json) — этапы флоу на это время берёт другой движок.
+    var engineLimits: [String: Date] = EngineLimitHit.load()
     /// Ленты задач: загружаются при первом обращении, каждая — свой наблюдаемый объект.
     @ObservationIgnored private var feedBoxes: [Int: FeedBox] = [:]
     /// Последнее значимое событие задачи (не действие модели и не служебное) — сайдбар, входящие, главная.

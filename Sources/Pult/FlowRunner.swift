@@ -7,6 +7,8 @@ final class FlowRunner {
     let taskId: Int
     private var sessions: [AgentSession] = []
     private var stopped = false
+    /// Сколько раз за прогон этап повторён на другом движке из-за лимита — чтобы не крутиться, если лимит кончается у всех.
+    private var limitRetries = 0
 
     init(store: AppStore, taskId: Int) {
         self.store = store
@@ -46,10 +48,21 @@ final class FlowRunner {
                 store.streaming[taskId] = nil   // недописанный ответ этапа не висит на экране
                 if stopped { return }
                 store.append(taskId, FeedEvent(kind: .error, stageId: stage.id, text: error.localizedDescription))
+                // движок упёрся в лимит — запоминаю и повторяю этап: roleFor отдаст его движку, у которого лимит есть
+                if let hit = error as? EngineLimitHit {
+                    store.markLimited(hit)
+                    closeAll()
+                    if limitRetries < 3, store.fallbackEngine(for: hit.engine) != nil {
+                        limitRetries += 1
+                        continue
+                    }
+                }
+                let allOut = error is EngineLimitHit && Engine.allCases.allSatisfy { store.limitedUntil($0) != nil }
                 store.update(taskId) {
                     $0.status = .waiting
                     $0.waitReason = .error
-                    $0.waitText = "Этап «\(stage.name)» упал: \(error.localizedDescription.prefix(300))"
+                    $0.waitText = allOut ? "Этап «\(stage.name)» стоит: все модели упёрлись в лимит. Напиши, когда лимит появится, — этап повторится"
+                        : "Этап «\(stage.name)» упал: \(error.localizedDescription.prefix(300))"
                     $0.stages[$0.currentStage].status = "pending"
                 }
                 CaseFile.write(store: store, taskId: taskId)
@@ -204,6 +217,15 @@ final class FlowRunner {
             let parts = o.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             if let e = Engine(rawValue: String(parts[0])) { r.engine = e; r.model = parts.count > 1 ? String(parts[1]) : "" }
         }
+        // движок без лимита — роль на это время берёт другой, с его моделью по умолчанию
+        if let until = store.limitedUntil(r.engine), let alt = store.fallbackEngine(for: r.engine) {
+            let tf = DateFormatter()
+            tf.dateFormat = Calendar.current.isDateInToday(until) ? "HH:mm" : "d MMM HH:mm"
+            store.append(taskId, FeedEvent(kind: .system, role: r.id,
+                                           text: "У \(r.engine.title) кончился лимит (до \(tf.string(from: until))) — \(r.name.lowercased()) работает на \(alt.title)"))
+            r.engine = alt
+            r.model = ""
+        }
         return r
     }
 
@@ -228,7 +250,13 @@ final class FlowRunner {
 
     private func say(_ s: AgentSession, role: AgentRole, stage: FlowStage, round: Int, _ text: String) async throws -> String {
         if stopped { throw ACPError.rpc("остановлено") }
-        let reply = try await s.prompt(text)
+        let reply: String
+        do { reply = try await s.prompt(text) } catch {
+            if !stopped, let hit = EngineLimitHit.detect(s.engine, error.localizedDescription) { throw hit }
+            throw error
+        }
+        // Gemini сообщает о кончившейся квоте обычным ответом — его в ленту не пишу, это ошибка
+        if let hit = EngineLimitHit.detect(s.engine, reply, reply: true) { throw hit }
         store.streaming[taskId] = nil
         store.append(taskId, FeedEvent(kind: .agent, role: role.id, engine: s.engine.rawValue, model: s.model,
                                        stageId: stage.id, round: round, text: reply, usage: s.lastUsage))
