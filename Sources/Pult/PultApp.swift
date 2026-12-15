@@ -6,6 +6,7 @@ struct PultApp: App {
     @State private var store = AppStore()
 
     init() {
+        HangCatcher.start()
         if CommandLine.arguments.contains("--acp-test") {
             let engine: Engine = CommandLine.arguments.compactMap(Engine.init(rawValue:)).first ?? .claude
             Task.detached {
@@ -219,10 +220,11 @@ struct PultApp: App {
             NSApplication.shared.setActivationPolicy(.prohibited)
             return
         }
-        // замер, пока человек работает за Маком: окно прозрачное, сквозь него кликается, фокус не забирает (Perf.stealth)
-        if PerfHarness.stealth {
+        // замер, пока человек работает за Маком: фокус не забирает, окно — на экране без курсора;
+        // в stealth ещё и прозрачное, сквозь него кликается (Perf.stealth)
+        if PerfHarness.on {
             NSApplication.shared.setActivationPolicy(.accessory)
-            PerfHarness.hideWindows()
+            PerfHarness.placeWindows()
             return
         }
         // запуск через `swift run` — делаем из процесса нормальное оконное приложение

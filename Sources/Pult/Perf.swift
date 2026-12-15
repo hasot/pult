@@ -17,16 +17,26 @@ enum PerfHarness {
     /// PULT_PERF_WIDTH=1200: ширина окна замера (по умолчанию 1440) — узкое окно, где шапка задачи не помещается.
     static let width = CGFloat(Double(env["PULT_PERF_WIDTH"] ?? "") ?? 1440)
 
-    /// Каждое новое окно — сразу прозрачным и сквозным, до первого показа.
-    @MainActor static func hideWindows() {
+    /// Экран, где человек не работает (без курсора); один экран — главный.
+    @MainActor static var spareScreen: NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { !NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
+    }
+
+    /// Каждое новое окно замера — на экран без курсора, до первого показа; в stealth ещё и прозрачным и сквозным.
+    /// Видимое окно (замер колесом) тоже не лезет на экран, где работает человек, и фокус не забирает.
+    @MainActor static func placeWindows() {
+        var placed = Set<ObjectIdentifier>()
         NotificationCenter.default.addObserver(forName: NSWindow.didUpdateNotification, object: nil, queue: .main) { n in
             MainActor.assumeIsolated {
-                guard let w = n.object as? NSWindow, w.ignoresMouseEvents == false else { return }
-                w.alphaValue = 0.01
-                w.ignoresMouseEvents = true
-                w.hasShadow = false
-                let mouse = NSEvent.mouseLocation
-                if let s = NSScreen.screens.first(where: { !NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main {
+                guard let w = n.object as? NSWindow, !placed.contains(ObjectIdentifier(w)) else { return }
+                placed.insert(ObjectIdentifier(w))
+                if stealth {
+                    w.alphaValue = 0.01
+                    w.ignoresMouseEvents = true
+                    w.hasShadow = false
+                }
+                if let s = spareScreen {
                     w.setFrame(NSRect(x: s.visibleFrame.minX + 40, y: s.visibleFrame.maxY - 900 - 40, width: width, height: 900), display: false)
                 }
             }
@@ -40,6 +50,8 @@ enum PerfHarness {
 
     @MainActor static func start(_ store: AppStore, open rootOpen: @escaping (Int) -> Void) {
         guard on, let id = openTask else { return }
+        // PULT_PERF_BLOCK=5: главный поток занят 5 с — проверка ловушки зависаний (HangCatcher)
+        if let b = Double(env["PULT_PERF_BLOCK"] ?? "") { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Thread.sleep(forTimeInterval: b) } }
         // PULT_PERF_CASE=1: заметка задачи пишется в фоне — проверяю, что case.md появился целиком и главный поток не ждал
         if env["PULT_PERF_CASE"] != nil {
             let url = Paths.taskDir(id).appendingPathComponent("case.md")
@@ -248,9 +260,8 @@ enum PerfHarness {
     @MainActor private static func run(_ store: AppStore, _ id: Int) {
         let seconds = Double(env["PULT_PERF_SECONDS"] ?? "") ?? 40
         // окно всегда видно и одного размера: перекрытое окно macOS не рисует, и замер вышел бы заниженным
-        if let w = NSApp.windows.first(where: { $0.isVisible }) ?? NSApp.windows.first, let screen = NSScreen.main {
-            w.level = .floating
-            if !stealth { w.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 900 - 40, width: width, height: 900), display: true) }
+        if let w = NSApp.windows.first(where: { $0.isVisible }) ?? NSApp.windows.first {
+            w.level = .floating   // на экране без курсора (placeWindows) — поверх только там
             w.orderFrontRegardless()
         }
         let watchdog = Watchdog()
