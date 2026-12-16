@@ -278,7 +278,7 @@ struct TaskDetailView: View {
             LazyMenu(items: { store.templates.map { x in MenuAction(title: x.name) { store.changeTemplate(t.id, to: x.id) } } }) {
                 Chip(text: tpl.name)
             }.fixedSize()
-            TaskBadges(task: t).fixedSize()
+            TaskBadgesRow(task: t)
             Spacer(minLength: 8)
             TaskLoadLabel(taskId: t.id)
             if t.status == .running || t.status == .queue {

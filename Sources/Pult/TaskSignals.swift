@@ -467,6 +467,19 @@ final class TaskSignals {
     }
 }
 
+/// Значки в строке шапки: помещаются — как есть, не помещаются — прокрутка вбок. С `.fixedSize()` строка не сжималась,
+/// и у задачи с четырьмя PR, стендом и сервером (#291) шапка становилась шире окна — всё окно уезжало за края.
+struct TaskBadgesRow: View {
+    let task: TaskItem
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            TaskBadges(task: task).fixedSize()
+            ScrollView(.horizontal, showsIndicators: false) { TaskBadges(task: task).fixedSize() }
+        }
+    }
+}
+
 /// Значки задачи: PR и сервер — в шапке задачи, в сайдбаре и на карточках.
 struct TaskBadges: View {
     @Environment(TaskSignals.self) var signals

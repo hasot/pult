@@ -1020,7 +1020,8 @@ struct WindowRoot: ViewModifier {
             CGSize(width: max(minWidth, proposal.width ?? minWidth), height: max(minHeight, proposal.height ?? minHeight))
         }
         func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-            for v in subviews { v.place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center, proposal: ProposedViewSize(bounds.size)) }   // как .frame: по центру
+            // от левого верхнего угла: если содержимое всё же шире окна, уезжает за правый край, а не в обе стороны (боковая панель видна)
+            for v in subviews { v.place(at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading, proposal: ProposedViewSize(bounds.size)) }
         }
         // по умолчанию линии выравнивания собираются из детей — то есть всё содержимое раскладывается ради вопроса о размере окна
         func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
