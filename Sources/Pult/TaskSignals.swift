@@ -467,16 +467,21 @@ final class TaskSignals {
     }
 }
 
-/// Значки в строке шапки: помещаются — как есть, не помещаются — прокрутка вбок. С `.fixedSize()` строка не сжималась,
-/// и у задачи с четырьмя PR, стендом и сервером (#291) шапка становилась шире окна — всё окно уезжало за края.
-struct TaskBadgesRow: View {
+/// Значки шапки задачи — своей строкой под ней, с переносом: все ссылки видны целиком, и шапка не шире окна
+/// (с `.fixedSize()` в одной строке у #291 с четырьмя PR окно уезжало за края). Нет значков — строки нет.
+struct TaskBadgesBar: View {
+    @Environment(TaskSignals.self) var signals
+    @Environment(AppStore.self) var store
     let task: TaskItem
+    var bottom: CGFloat = 0
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            TaskBadges(task: task).fixedSize()
-            ScrollView(.horizontal, showsIndicators: false) { TaskBadges(task: task).fixedSize() }
-        }
+        if has { TaskBadges(task: task, wrap: true).padding(.bottom, bottom) }
+    }
+
+    private var has: Bool {
+        task.reviewPR != nil || !task.allPRs.isEmpty || signals.stands[task.id] != nil || !(signals.servers[task.id] ?? []).isEmpty
+            || store.feedIfLoaded(task.id).flatMap { TaskSignals.lastLaunch(taskId: task.id, $0, taskPort: AppStore.port(for: task.id)) } != nil
     }
 }
 
@@ -486,9 +491,11 @@ struct TaskBadges: View {
     @Environment(AppStore.self) var store
     let task: TaskItem
     var compact = false
+    var wrap = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        let row = wrap ? AnyLayout(FlowLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
+        row {
             if let pr = task.reviewPR {   // чужой PR, который меня тегнули отревьюить
                 if compact {
                     Image(systemName: "eye").font(.system(size: 9, weight: .semibold)).foregroundStyle(pr.color)

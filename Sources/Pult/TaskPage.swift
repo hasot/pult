@@ -51,8 +51,8 @@ struct TaskActivityPage: View {
                     .foregroundStyle(statusColor(t.status)).background(statusColor(t.status).opacity(0.14), in: Capsule())
                 Text("\(store.project(t.projectId)?.name ?? "") · #\(t.id)").font(.system(size: 12)).foregroundStyle(Palette.muted)
                 if let l = t.linear { Text(l.identifier).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color(hex: 0x8B93F8)) }
-                TaskBadgesRow(task: t)
             }
+            TaskBadgesBar(task: t)
             Text(t.title).font(.system(size: 22, weight: .semibold)).textSelection(.enabled)
         }
     }

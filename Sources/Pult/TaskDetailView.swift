@@ -257,54 +257,57 @@ struct TaskDetailView: View {
     // MARK: Header
 
     private func header(_ t: TaskItem, _ tpl: FlowTemplate) -> some View {
-        HStack(spacing: 12) {
-            Button("← Назад", action: close).buttonStyle(.plain).foregroundStyle(Palette.muted)
-            Picker("", selection: $page) {
-                Text("Задача").tag(true)
-                Text("Чаты").tag(false)
-            }.pickerStyle(.segmented).labelsHidden().fixedSize()
-            .help("Задача — описание и вся история работы (как в Jira); Чаты — переписка с моделями")
-            Text("\(store.project(t.projectId)?.name ?? "") · #\(t.id)").font(.system(size: 12)).foregroundStyle(Palette.muted)
-            if editingTitle {
-                TextField("Название", text: $titleDraft)
-                    .textFieldStyle(.plain).font(.system(size: 16, weight: .semibold))
-                    .onSubmit { store.renameTask(t.id, titleDraft); editingTitle = false }
-                    .onExitCommand { editingTitle = false }
-                    .layoutPriority(-1)
-            } else {
-                Text(t.title).font(.system(size: 16, weight: .semibold)).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
-                    .onTapGesture(count: 2) { titleDraft = t.title; editingTitle = true }
-                    .help("Двойной клик — переименовать")
-            }
-            LazyMenu(items: { store.templates.map { x in MenuAction(title: x.name) { store.changeTemplate(t.id, to: x.id) } } }) {
-                Chip(text: tpl.name)
-            }.fixedSize()
-            TaskBadgesRow(task: t)
-            Spacer(minLength: 8)
-            TaskLoadLabel(taskId: t.id)
-            if t.status == .running || t.status == .queue {
-                Button("Остановить задачу") { store.stop(t.id) }.tint(Palette.danger)
-            } else if t.status == .waiting && (t.waitReason == .stopped || t.waitReason == .error) {
-                Button("Продолжить") { store.resume(t.id) }
-            }
-            LazyMenu(items: {
-                var m: [MenuAction] = []
-                if let wt = store.task(taskId)?.worktree, !wt.isEmpty {
-                    m.append(MenuAction(title: "Открыть worktree в Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: wt)) })
-                    m.append(MenuAction(title: "Удалить worktree…") {
-                        Task { let d = await store.dirtyFiles(taskId); if d.isEmpty { store.removeWorktree(taskId) } else { confirmRemove = d } }
-                    })
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Button("← Назад", action: close).buttonStyle(.plain).foregroundStyle(Palette.muted)
+                Picker("", selection: $page) {
+                    Text("Задача").tag(true)
+                    Text("Чаты").tag(false)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                .help("Задача — описание и вся история работы (как в Jira); Чаты — переписка с моделями")
+                Text("\(store.project(t.projectId)?.name ?? "") · #\(t.id)").font(.system(size: 12)).foregroundStyle(Palette.muted)
+                if editingTitle {
+                    TextField("Название", text: $titleDraft)
+                        .textFieldStyle(.plain).font(.system(size: 16, weight: .semibold))
+                        .onSubmit { store.renameTask(t.id, titleDraft); editingTitle = false }
+                        .onExitCommand { editingTitle = false }
+                        .layoutPriority(-1)
+                } else {
+                    Text(t.title).font(.system(size: 16, weight: .semibold)).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
+                        .onTapGesture(count: 2) { titleDraft = t.title; editingTitle = true }
+                        .help("Двойной клик — переименовать")
                 }
-                m.append(MenuAction(title: "Удалить задачу", destructive: true) { store.delete(taskId); close() })
-                return m
-            }) {
-                Image(systemName: "ellipsis.circle").font(.system(size: 14)).foregroundStyle(Palette.muted).frame(width: 22, height: 22)
-            }.fixedSize()
-            PanelToggle(systemImage: "sidebar.right", help: inspectorHidden ? "Показать панель задачи (⌥⌘0)" : "Скрыть панель задачи (⌥⌘0)") {
-                withAnimation(.easeOut(duration: 0.15)) { inspectorHidden.toggle() }
+                LazyMenu(items: { store.templates.map { x in MenuAction(title: x.name) { store.changeTemplate(t.id, to: x.id) } } }) {
+                    Chip(text: tpl.name)
+                }.fixedSize()
+                Spacer(minLength: 8)
+                TaskLoadLabel(taskId: t.id)
+                if t.status == .running || t.status == .queue {
+                    Button("Остановить задачу") { store.stop(t.id) }.tint(Palette.danger)
+                } else if t.status == .waiting && (t.waitReason == .stopped || t.waitReason == .error) {
+                    Button("Продолжить") { store.resume(t.id) }
+                }
+                LazyMenu(items: {
+                    var m: [MenuAction] = []
+                    if let wt = store.task(taskId)?.worktree, !wt.isEmpty {
+                        m.append(MenuAction(title: "Открыть worktree в Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: wt)) })
+                        m.append(MenuAction(title: "Удалить worktree…") {
+                            Task { let d = await store.dirtyFiles(taskId); if d.isEmpty { store.removeWorktree(taskId) } else { confirmRemove = d } }
+                        })
+                    }
+                    m.append(MenuAction(title: "Удалить задачу", destructive: true) { store.delete(taskId); close() })
+                    return m
+                }) {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 14)).foregroundStyle(Palette.muted).frame(width: 22, height: 22)
+                }.fixedSize()
+                PanelToggle(systemImage: "sidebar.right", help: inspectorHidden ? "Показать панель задачи (⌥⌘0)" : "Скрыть панель задачи (⌥⌘0)") {
+                    withAnimation(.easeOut(duration: 0.15)) { inspectorHidden.toggle() }
+                }
             }
+            .frame(height: 56)
+            TaskBadgesBar(task: t, bottom: 12)
         }
-        .padding(.horizontal, 24).frame(height: 56)
+        .padding(.horizontal, 24)
     }
 
     // MARK: Flow
