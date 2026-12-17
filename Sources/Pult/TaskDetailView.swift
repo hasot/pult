@@ -15,7 +15,8 @@ struct TaskDetailView: View {
     /// вешала Пульт на раскладке при каждом новом шаге агента.
     @State private var shown = Self.feedPage
     static let feedPage = 40
-    @MainActor static var driftPending = false
+    @MainActor static var followPending = false
+    @State private var scroller = FeedScroller()
     /// Страница задачи (как в Jira) вместо чатов; с доски открывается она.
     @State private var page = false
     /// Открытие в три кадра: сначала шапка и лента (за ними задачу и открывают), потом поле ввода, потом правая колонка.
@@ -472,7 +473,7 @@ struct TaskDetailView: View {
                     }
                     if streaming {
                         StreamingMessage(box: stream, name: threadTitle ?? roles[stream.role]?.name ?? (stream.role == "chat" ? "Чат" : stream.role)) {
-                            if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+                            follow(proxy)
                         }
                         .id("stream")
                     }
@@ -486,33 +487,42 @@ struct TaskDetailView: View {
                             .font(.system(size: 12)).foregroundStyle(Palette.faint).frame(maxWidth: .infinity).padding(.top, 40)
                     }
                     // новая строка «что происходит» — вниз, если я внизу; её текст читает только этот якорь, не весь экран
-                    BottomAnchor(box: store.activityBox(t.id, thread)) { if stickToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+                    BottomAnchor(box: store.activityBox(t.id, thread)) { follow(proxy) }
                         .id("bottom")
                 }
                 .padding(.horizontal, 28).padding(.vertical, 20)
                 .frame(maxWidth: 880).frame(maxWidth: .infinity)
+                .background(ScrollerFinder(scroller: scroller))
             }
-            .trackBottom($stickToBottom) {
-                // доводка — следующим проходом и одна на проход: прокрутка внутри обновления геометрии снова меняла геометрию
-                // (ленивая лента переоценивает высоты), и SwiftUI крутил это в одном обновлении, не возвращаясь к событиям
-                guard !Self.driftPending else { return }
-                Self.driftPending = true
-                DispatchQueue.main.async {
-                    Self.driftPending = false
-                    guard stickToBottom else { return }
-                    PerfHarness.count("drift")
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
-            }
-            .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .trackBottom($stickToBottom)
+            // открылась — сразу внизу, без прокрутки к якорю: прокрутка к «bottom» ленивой ленты с оценочными высотами строк
+            // при открытии гоняла раскладку по кругу («OnScrollGeometryChange tried to update multiple times per frame»)
+            .defaultScrollAnchor(.bottom)
+            .onAppear { DispatchQueue.main.async { follow(proxy) } }
             .onChange(of: mine.count) { _, _ in
                 // своё сообщение — всегда вниз; ответы и действия модели — только если я и так внизу
                 guard stickToBottom || mine.last?.role == "me" else { return }
                 stickToBottom = true
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+                follow(proxy)
             }
-            .onChange(of: thread) { _, _ in stickToBottom = true; shown = Self.feedPage; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: thread) { _, _ in stickToBottom = true; shown = Self.feedPage; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { follow(proxy) } }
         }
+        .layoutBoundary()   // лента сама уточняет высоты строк — окно из-за этого свои размеры не пересчитывает
+        }
+    }
+
+    /// Докрутить ленту вниз, если я внизу, — следующим проходом и не больше раза за проход. Прокрутка прямо из обновления
+    /// (новый кусок ответа, сдвиг геометрии) снова меняла геометрию ленивой ленты, и SwiftUI крутил это внутри одного кадра:
+    /// «OnScrollGeometryChange tried to update multiple times per frame», а следом — зависания на минуты (17.12, при открытии задачи).
+    private func follow(_ proxy: ScrollViewProxy) {
+        guard stickToBottom, !Self.followPending else { return }
+        Self.followPending = true
+        DispatchQueue.main.async {
+            Self.followPending = false
+            guard stickToBottom else { return }
+            PerfHarness.count("follow")
+            // прямо в AppKit, в конец документа: scrollTo("bottom") в ленивой ленте не долетает — высоты строк оценочные
+            if !scroller.settle(while: { stickToBottom }) { proxy.scrollTo("bottom", anchor: .bottom) }
         }
     }
 
@@ -909,7 +919,7 @@ struct TaskLoadLabel: View {
 struct StreamingMessage: View {
     let box: StreamBox
     let name: String
-    let onGrow: () -> Void
+    var onGrow: () -> Void = {}
 
     var body: some View {
         let _ = PerfHarness.count("stream")
@@ -1462,10 +1472,10 @@ private extension View {
     /// самого низа. Раньше в зоне 80 pt лента оставалась «внизу», и каждый кусок идущего ответа возвращал её вниз — медленной
     /// прокруткой из этой зоны было не выбраться. Без меня смещение тоже меняется (ленивая лента уточняет высоты строк),
     /// поэтому по одной геометрии «я листаю» не определить. Вернуться «вниз» — докрутить до низа (последние 80 pt).
-    /// Если контент вырос под нами (новая запись, уточнились высоты), а лента была внизу — drift() возвращает её вниз.
-    @ViewBuilder func trackBottom(_ atBottom: Binding<Bool>, drift: @escaping () -> Void) -> some View {
+    /// Если контент вырос под нами (новая запись, кусок ответа), а лента была внизу, — её докручивает follow() через AppKit.
+    @ViewBuilder func trackBottom(_ atBottom: Binding<Bool>) -> some View {
         if #available(macOS 15.0, *) {
-            modifier(BottomTracker(atBottom: atBottom, drift: drift))
+            modifier(BottomTracker(atBottom: atBottom))
         } else {
             self
         }
@@ -1475,26 +1485,91 @@ private extension View {
 @available(macOS 15.0, *)
 private struct BottomTracker: ViewModifier {
     @Binding var atBottom: Bool
-    let drift: () -> Void
-    @State private var userScrolling = false
-    /// Колесо мыши (не трекпад) проходит фазы interacting → idle за одно событие — сдвиг ленты приходит уже после idle.
-    @State private var userScrolledAt = Date.distantPast
+    /// Обычный класс, не @State: фаза прокрутки и отложенная запись не перерисовывают ленту.
+    @State private var s = ScrollTrack()
 
     func body(content: Content) -> some View {
         content
             .onScrollPhaseChange { _, phase in
-                userScrolling = phase == .interacting || phase == .decelerating
-                if userScrolling { userScrolledAt = Date(); PerfHarness.count("userScroll") }
+                s.userScrolling = phase == .interacting || phase == .decelerating
+                if s.userScrolling { s.userScrolledAt = Date(); PerfHarness.count("userScroll") }
             }
-            .onScrollGeometryChange(for: BottomGap.self) { g in
-                BottomGap(offset: g.contentOffset.y, gap: g.contentSize.height - g.contentOffset.y - g.containerSize.height)
+            // геометрию смотрю, только пока листаю сам (и полсекунды после — колесо двигает ленту уже после idle). Без меня
+            // ленту двигают открытие задачи и идущий ответ: ленивая лента уточняет высоты, геометрия меняется по нескольку раз
+            // за кадр, и на этом SwiftUI крутил раскладку минутами (зависания 17.12). Низ при росте держит follow() → FeedScroller.
+            .onScrollGeometryChange(for: BottomGap?.self) { g in
+                s.userScrolling || Date().timeIntervalSince(s.userScrolledAt) < 0.5
+                    ? BottomGap(offset: g.contentOffset.y, gap: g.contentSize.height - g.contentOffset.y - g.containerSize.height) : nil
             } action: { old, new in
-                let userScrolling = userScrolling || Date().timeIntervalSince(userScrolledAt) < 0.3
-                if userScrolling && new.offset < old.offset - 0.5 { if atBottom { atBottom = false } }
-                else if new.gap <= 80 { if !atBottom && (userScrolling || new.gap <= 1) { atBottom = true } }
-                else if atBottom { drift() }
+                guard let old, let new else { return }
+                // внутри обновления геометрии ничего не меняю: atBottom — следующим проходом
+                if new.offset < old.offset - 0.5 { set(false) }
+                else if new.gap <= 80 { set(true) }
             }
     }
+
+    private func set(_ v: Bool) {
+        s.want = v
+        guard !s.pending else { return }
+        s.pending = true
+        DispatchQueue.main.async {
+            s.pending = false
+            if atBottom != s.want { atBottom = s.want }
+        }
+    }
+}
+
+/// Прокрутка ленты в AppKit: докрутить в самый низ без поиска якоря в ленивой ленте и без слежки SwiftUI за геометрией.
+@MainActor final class FeedScroller {
+    weak var view: NSScrollView?
+    private var until = Date.distantPast
+
+    /// В конец сейчас и ещё полсекунды раз в 50 мс: ленивая лента дорисовывает нижние строки и уточняет высоту документа.
+    /// false — ленту ещё не нашёл.
+    func settle(while on: @escaping () -> Bool) -> Bool {
+        guard view != nil else { return false }
+        let settling = until > Date()
+        until = Date().addingTimeInterval(0.5)
+        toBottom()
+        if !settling { tick(on) }
+        return true
+    }
+
+    private func tick(_ on: @escaping () -> Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, on() else { return }
+            self.toBottom()
+            if self.until > Date() { self.tick(on) }
+        }
+    }
+
+    private func toBottom() {
+        guard let sv = view, let doc = sv.documentView else { return }
+        let clip = sv.contentView
+        let y = max(0, doc.frame.height - clip.bounds.height)
+        guard abs(clip.bounds.origin.y - y) > 0.5 else { return }
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: y))
+        sv.reflectScrolledClipView(clip)
+    }
+}
+
+/// Находит NSScrollView ленты: пустая вью внутри содержимого прокрутки.
+private struct ScrollerFinder: NSViewRepresentable {
+    let scroller: FeedScroller
+    func makeNSView(context: Context) -> Finder { let v = Finder(); v.scroller = scroller; return v }
+    func updateNSView(_ v: Finder, context: Context) {}
+    final class Finder: NSView {
+        weak var scroller: FeedScroller?
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if let sv = enclosingScrollView { scroller?.view = sv } }
+    }
+}
+
+private final class ScrollTrack {
+    var userScrolling = false
+    /// Колесо мыши (не трекпад) проходит фазы interacting → idle за одно событие — сдвиг ленты приходит уже после idle.
+    var userScrolledAt = Date.distantPast
+    var want = true
+    var pending = false
 }
 
 private struct BottomGap: Equatable { let offset: CGFloat, gap: CGFloat }

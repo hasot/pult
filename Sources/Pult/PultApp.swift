@@ -65,7 +65,7 @@ struct PultApp: App {
                 @MainActor func shot(_ name: String) {
                     let v = VStack(alignment: .leading, spacing: 14) {
                         ForEach(st.feed(id).suffix(6)) { e in FeedRow(event: e, roles: roles).equatable() }
-                        if box.active { StreamingMessage(box: box, name: "Чат") {} }
+                        if box.active { StreamingMessage(box: box, name: "Чат") }
                     }.padding(20).frame(width: 900).background(Palette.bg).environment(st).environment(\.colorScheme, .dark)
                     let r = ImageRenderer(content: v)
                     r.scale = 1.5
@@ -1004,6 +1004,13 @@ struct SidebarRail: View {
     }
 }
 
+extension View {
+    /// Граница раскладки: размер — ровно предложенный, содержимое не спрашивается. Ленивая лента сама уточняет высоты строк;
+    /// без границы каждое уточнение заново меряло всё окно (боковая панель, шапка, правая панель) — в снимках зависаний 17.12
+    /// главный поток минутами крутил раскладку от корня окна.
+    func layoutBoundary() -> some View { modifier(WindowRoot(minWidth: 0, minHeight: 0)) }
+}
+
 /// Корень окна (RootView). NSHostingView при каждом обновлении экрана спрашивает у содержимого минимальный размер окна,
 /// а `.frame(minWidth:minHeight:)` отвечает на это, измеряя всё дерево целиком — лишний полный проход раскладки
 /// (на открытии большой задачи ~20 мс). Здесь ответ сразу: минимум окна известен, содержимое просто занимает окно.
@@ -1020,6 +1027,7 @@ struct WindowRoot: ViewModifier {
             CGSize(width: max(minWidth, proposal.width ?? minWidth), height: max(minHeight, proposal.height ?? minHeight))
         }
         func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            PerfHarness.count(minWidth > 0 ? "rootLayout" : "boundaryLayout")
             // от левого верхнего угла: если содержимое всё же шире окна, уезжает за правый край, а не в обе стороны (боковая панель видна)
             for v in subviews { v.place(at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading, proposal: ProposedViewSize(bounds.size)) }
         }
